@@ -1,0 +1,24 @@
+# Локальные настройки и секреты
+.env
+.env.*
+!.env.example
+secrets/
+*.key
+*.pem
+
+# ESP-IDF: результаты сборки и локальная конфигурация
+build/
+sdkconfig
+sdkconfig.old
+
+# Инструменты и зависимости
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+node_modules/
+
+# Локальные файлы ОС
+.DS_Store
+Thumbs.db
+Desktop.ini
