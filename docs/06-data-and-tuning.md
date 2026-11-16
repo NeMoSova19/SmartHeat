@@ -44,7 +44,9 @@ role, room_id, measured_uptime_ms, received_uptime_ms, age_at_receive_ms, status
 temperature_c, humidity_pct
 ```
 
-`humidity_pct` отсутствует у DS18B20; `room_id` отсутствует у уличной точки.
+`humidity_pct` отсутствует, если датчик не измеряет влажность.
+У выбранного для комнат и улицы [SHT40](02-hardware.md#sht40) доступны обе величины;
+`room_id` отсутствует у уличной точки.
 `measured_uptime_ms` относится к часам спутника и его `node_boot_id`;
 общее `uptime_ms` и `received_uptime_ms` — к часам главного.
 `age_at_receive_ms` описывает возраст в момент приёма по правилам
