@@ -281,7 +281,7 @@ CH57x/CH58x/CH59x [5]. Отдельный USB-UART программатор дл
 ## CH592F и Nordic nRF52840
 
 Сравнение для спутника с SHT40, периодическим BLE-обменом и CR2032.
-Это характеристики МК из WCH V1.9 [2] и Nordic Product Specification [13–16],
+Это характеристики МК из WCH V1.9 [2] и Nordic Product Specification V1.5 [13],
 а не результаты испытаний готовых плат. Выбор владельцем не сделан.
 
 | Параметр | CH592F | nRF52840 |
@@ -304,8 +304,9 @@ CH57x/CH58x/CH59x [5]. Отдельный USB-UART программатор дл
 
 ### Потребление и границы сравнения
 
-У Nordic таблица общих токов МК относится к 3 В, 25 °C, Normal Voltage mode,
-DC-DC и измерению после загрузки во flash при выключенном отладчике [14].
+У Nordic таблица общих токов МК относится к 3 В, 25 °C, Normal Voltage mode;
+по умолчанию CPU спит WFI/WFE, регулятор — LDO, если сценарий не задаёт иное.
+Для приведённых ниже сценариев радио явно включён DC-DC [13, раздел 5.2].
 У WCH — к 3,3 В и 25 °C с условиями [раздела токов](#weact-current).
 Это близкие, но не одинаковые условия.
 
@@ -313,20 +314,20 @@ DC-DC и измерению после загрузки во flash при вык
 |-------|-------|----------|
 | Сон с RTC и сохранением всей RAM | 2,5 мкА: 26 КБ, ядро и конфигурация USB/RF, внешний LSE | 3,16 мкА: 256 КБ, System ON, внутренний LFRC и RTC |
 | Минимальный режим без RAM и RTC | Shutdown порядка 0,3–0,4 мкА, пробуждение через сброс | System OFF 0,40 мкА; периодический опрос без отдельного источника пробуждения не обеспечивается |
-| Передача 0 dBm, паспортный ток радиоблока с DC-DC | 3,5 мА при Fsys = 80 МГц | 4,8 мА, BLE 1M |
-| Приём, паспортный ток радиоблока с DC-DC | 3,4 мА | 4,6 мА, BLE 1M |
+| Передача 0 dBm, паспортный ток BLE с DC-DC | 3,5 мА в таблице токов модулей, Fsys = 80 МГц | 4,8 мА, TX only, BLE 1M |
+| Приём, паспортный ток BLE с DC-DC | 3,4 мА в таблице токов модулей | 4,6 мА, RX only, BLE 1M |
 
-Источники сна — WCH, таблица 5-3 [2], Nordic Sleep [15].
+Источники сна — WCH, таблица 5-3 [2], Nordic, раздел 5.2.1.1 [13].
 Источники низкочастотных часов в этих двух профилях различаются;
 3,16 мкА не являются оценкой режима Nordic с внешним кварцем.
-Токи радио — WCH, таблица 20-4 [2], Nordic RADIO [16].
+Токи радио — WCH, таблица 20-4 [2], Nordic, разделы 6.20.15.2–6.20.15.3 [13].
 В другом разделе Nordic, **Current consumption → Radio transmitting/receiving**,
-приведены уже токи МК с тактированием и DMA: 6,40 мА при передаче 0 dBm
-и 6,26 мА при приёме BLE 1M [17]. Их нельзя смешивать с током одного радиоблока
+приведены токи сценария МК с HFXO: 6,40 мА при передаче 0 dBm
+и 6,26 мА при приёме BLE 1M [13, раздел 5.2.1.5]. Их нельзя смешивать с TX/RX only
 или выдавать за средний ток спутника.
 
 Сохранение всех 256 КБ Nordic не обязательно: можно отключать неиспользуемые
-секции RAM. Его 1,50 мкА для System ON с RTC, но **без сохранения RAM** [15],
+секции RAM. Его 1,50 мкА для System ON с RTC, но **без сохранения RAM** [13],
 не являются режимом сна готового BLE-приложения с сохранённым состоянием.
 Выбор режима делается по прошивке; сами по себе эти таблицы не устанавливают
 победителя по заряду полного цикла.
@@ -340,7 +341,7 @@ DC-DC и измерению после загрузки во flash при вык
 ### Практический выбор
 
 **Преимущество Nordic для разработки:** почти десятикратный запас RAM,
-поддержка nRF52840 в Zephyr, SDK производителя и готовый драйвер SHT4x [18–20].
+поддержка nRF52840 в Zephyr, SDK производителя и готовый драйвер SHT4x [14–16].
 Это позволяет свободнее выбирать буферы, BLE-настройки и диагностику;
 вывод о меньшем риске нехватки памяти является инженерной оценкой.
 Конкретный выпуск SDK и совместимость драйвера с актуальными временами
@@ -422,25 +423,18 @@ TB-03F использует TLSR8253, а не TLSR8258. Питание моду�
 [CH592 SLEEP.c](https://github.com/WeActStudio/WeActStudio.WCH-BLE-Core/blob/master/Examples/CH592/ble/broadcaster/ble/HAL/SLEEP.c)
 и [CH584 SLEEP.c](https://github.com/WeActStudio/WeActStudio.WCH-BLE-Core/blob/master/Examples/CH584/ble/broadcaster/ble/HAL/SLEEP.c).
 
-[13] Nordic: nRF52840 Product Specification —
-[Key features](https://docs.nordicsemi.com/r/bundle/ps_nrf52840/page/keyfeatures_html5.html),
-[POWER — Power supply](https://docs.nordicsemi.com/r/bundle/ps_nrf52840/page/power.html)
-и [Recommended operating conditions](https://docs.nordicsemi.com/r/bundle/ps_nrf52840/page/recommended_op_conditions.html).
-Использована текущая HTML-редакция на 16 ноября 2026 года; точная редакция PDF
-и применимая ревизия кристалла ещё не закреплены.
+[13] [Nordic: nRF52840 Product Specification V1.5, 6 сентября 2021 года; копия документа производителя у Seeed](https://files.seeedstudio.com/wiki/XIAO-BLE/nRF52840_PS_v1.5.pdf):
+Feature list, разделы 4.2, 5.2, 5.3 и 6.20.15; сон — стр. 59,
+токи сценариев радио — стр. 61, питание — стр. 83, TX/RX only — стр. 358.
+Проверен именно этот выпуск; он не объявляется последним.
+Более новая редакция и применимость к ревизии купленного МК проверяются
+перед схемой и прошивкой. Официальный сайт Nordic ограничил прямое скачивание,
+поэтому числовые данные сверены по копии PDF.
 
-[14] [Nordic: Current consumption — условия измерений](https://docs.nordicsemi.com/r/bundle/ps_nrf52840/page/chapters/current_consumption/doc/frontpage.html).
+[14] [Nordic: репозиторий nRF Connect SDK](https://github.com/nrfconnect/sdk-nrf).
 
-[15] [Nordic: Sleep — таблица токов System ON/OFF](https://docs.nordicsemi.com/r/bundle/ps_nrf52840/page/_tmp/nrf52840/autodita/current/parameters.i_sleep.html).
-
-[16] [Nordic: RADIO — 2.4 GHz radio, Electrical specification, Radio current consumption (Transmitter / Receiver)](https://docs.nordicsemi.com/r/bundle/ps_nrf52840/page/radio.html).
-
-[17] [Nordic: Current consumption — Radio transmitting/receiving](https://docs.nordicsemi.com/r/bundle/ps_nrf52840/page/_tmp/nrf52840/autodita/current/parameters.i_radio.html).
-
-[18] [Nordic: репозиторий nRF Connect SDK](https://github.com/nrfconnect/sdk-nrf).
-
-[19] Zephyr: поддержка [nRF52840 DK](https://docs.zephyrproject.org/latest/boards/nordic/nrf52840dk/doc/index.html)
+[15] Zephyr: поддержка [nRF52840 DK](https://docs.zephyrproject.org/latest/boards/nordic/nrf52840dk/doc/index.html)
 и [nRF52840 Dongle, варианты загрузчика и внешнего программатора](https://docs.zephyrproject.org/latest/boards/nordic/nrf52840dongle/doc/index.html).
 Процедуры конкретных плат не считаются инструкциями для произвольного модуля.
 
-[20] [Zephyr: драйвер и binding Sensirion SHT4x](https://docs.zephyrproject.org/latest/build/dts/api/bindings/sensor/sensirion%2Csht4x.html).
+[16] [Zephyr: драйвер и binding Sensirion SHT4x](https://docs.zephyrproject.org/latest/build/dts/api/bindings/sensor/sensirion%2Csht4x.html).
