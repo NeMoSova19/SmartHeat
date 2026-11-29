@@ -32,7 +32,7 @@
             "group": "build"
         },
         {
-            "label": "CH592F · Flash with WCHISPTool",
+            "label": "CH592F · Flash",
             "type": "process",
             "command": "pwsh",
             "args": ["-NoProfile", "-File", "${workspaceFolder}/tools/firmware.ps1", "satellite", "flash"],

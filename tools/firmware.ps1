@@ -81,12 +81,29 @@ switch ($Action) {
         Invoke-Checked $cmake @('--build', $build)
     }
     'flash' {
-        if (!(Test-Path -LiteralPath (Join-Path $build 'smartheat_satellite.hex'))) {
+        $hex = Join-Path $build 'smartheat_satellite.hex'
+        if (!(Test-Path -LiteralPath $hex -PathType Leaf)) {
             throw 'Build the satellite firmware first.'
         }
-        Write-Output (Join-Path $build 'smartheat_satellite.hex')
-        # Открываем интерактивный выбор устройства и HEX для пользователя.
-        Start-Process -FilePath 'C:\WCH\WCHISPTool\WchIspStudio.exe' -WindowStyle Normal
+
+        $wchIsp = Join-Path $localRoot 'wchisp\wchisp-win-x64\wchisp.exe'
+        $wchDriverDir = 'C:\WCH\WCHISPTool'
+        if (!(Test-Path -LiteralPath $wchIsp -PathType Leaf)) {
+            throw "wchisp not found at $wchIsp. See docs/11-firmware-setup.md."
+        }
+        if (!(Test-Path -LiteralPath (Join-Path $wchDriverDir 'CH375DLL64.dll') -PathType Leaf)) {
+            throw "CH375DLL64.dll not found in $wchDriverDir. See docs/11-firmware-setup.md."
+        }
+
+        $previousPath = $env:PATH
+        try {
+            $env:PATH = "$wchDriverDir;$previousPath"
+            # Сначала проверяем модель, затем записываем с верификацией и перезапуском.
+            Invoke-Checked $wchIsp @('--usb', '--retry', '5', 'info', '--chip', 'CH592')
+            Invoke-Checked $wchIsp @('--usb', 'flash', $hex)
+        } finally {
+            $env:PATH = $previousPath
+        }
     }
     'openocd' {
         Push-Location $wchOpenOcd
