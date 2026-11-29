@@ -1,0 +1,13 @@
+set(CMAKE_SYSTEM_NAME Generic)
+set(CMAKE_SYSTEM_PROCESSOR riscv32)
+set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+
+file(TO_CMAKE_PATH "$ENV{SMARTHEAT_WCH_GCC_BIN}" WCH_BIN)
+set(CMAKE_C_COMPILER "${WCH_BIN}/riscv-none-embed-gcc.exe")
+set(CMAKE_CXX_COMPILER "${WCH_BIN}/riscv-none-embed-g++.exe")
+set(CMAKE_ASM_COMPILER "${CMAKE_C_COMPILER}")
+set(CMAKE_OBJCOPY "${WCH_BIN}/riscv-none-embed-objcopy.exe")
+
+set(CMAKE_C_FLAGS_INIT "-march=rv32imac -mabi=ilp32")
+set(CMAKE_CXX_FLAGS_INIT "${CMAKE_C_FLAGS_INIT}")
+set(CMAKE_ASM_FLAGS_INIT "${CMAKE_C_FLAGS_INIT}")

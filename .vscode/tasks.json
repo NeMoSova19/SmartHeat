@@ -1,0 +1,45 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            "label": "ESP32-S3 · Build",
+            "type": "process",
+            "command": "pwsh",
+            "args": ["-NoProfile", "-File", "${workspaceFolder}/tools/firmware.ps1", "controller", "build"],
+            "problemMatcher": ["$gcc"],
+            "group": { "kind": "build", "isDefault": true }
+        },
+        {
+            "label": "ESP32-S3 · Flash",
+            "type": "process",
+            "command": "pwsh",
+            "args": ["-NoProfile", "-File", "${workspaceFolder}/tools/firmware.ps1", "controller", "flash", "-Port", "${input:controllerPort}"],
+            "problemMatcher": []
+        },
+        {
+            "label": "ESP32-S3 · Monitor",
+            "type": "process",
+            "command": "pwsh",
+            "args": ["-NoProfile", "-File", "${workspaceFolder}/tools/firmware.ps1", "controller", "monitor", "-Port", "${input:controllerPort}"],
+            "problemMatcher": []
+        },
+        {
+            "label": "CH592F · Build",
+            "type": "process",
+            "command": "pwsh",
+            "args": ["-NoProfile", "-File", "${workspaceFolder}/tools/firmware.ps1", "satellite", "build"],
+            "problemMatcher": ["$gcc"],
+            "group": "build"
+        },
+        {
+            "label": "CH592F · Flash with WCHISPTool",
+            "type": "process",
+            "command": "pwsh",
+            "args": ["-NoProfile", "-File", "${workspaceFolder}/tools/firmware.ps1", "satellite", "flash"],
+            "problemMatcher": []
+        }
+    ],
+    "inputs": [
+        { "id": "controllerPort", "type": "promptString", "description": "Порт ESP32-S3", "default": "COM6" }
+    ]
+}
