@@ -7,6 +7,8 @@ enum {
     SAMPLE = 1 << 1,
     READ_SAMPLE = 1 << 2,
     STOP_ADV = 1 << 3,
+    LED_ON = 1 << 4,
+    LED_OFF = 1 << 5,
 };
 
 __attribute__((aligned(4))) uint32_t MEM_BUF[BLE_MEMHEAP_SIZE / 4];
@@ -85,6 +87,15 @@ static tmosEvents process_event(tmosTaskID task, tmosEvents events)
         publish(ok, temperature, humidity);
         return events ^ READ_SAMPLE;
     }
+    if (events & LED_ON) {
+        GPIOA_ResetBits(GPIO_Pin_8);
+        tmos_start_task(task, LED_OFF, MS1_TO_SYSTEM_TIME(80));
+        return events ^ LED_ON;
+    }
+    if (events & LED_OFF) {
+        GPIOA_SetBits(GPIO_Pin_8);
+        return events ^ LED_OFF;
+    }
     return 0;
 }
 
@@ -135,5 +146,6 @@ int main(void)
     GAP_SetParamValue(TGAP_DISC_ADV_INT_MIN, 160);
     GAP_SetParamValue(TGAP_DISC_ADV_INT_MAX, 160);
     tmos_set_event(satellite_task, START_BLE);
+    tmos_start_reload_task(satellite_task, LED_ON, MS1_TO_SYSTEM_TIME(5000));
     run_scheduler();
 }
