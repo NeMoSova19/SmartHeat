@@ -7,10 +7,53 @@ secrets/
 *.key
 *.pem
 
-# ESP-IDF: результаты сборки и локальная конфигурация
+# Каталоги сборки и локальная конфигурация
 build/
+build-*/
+*-build/
+cmake-build-*/
 sdkconfig
 sdkconfig.old
+CMakeUserPresets.json
+
+# Образы прошивок и результаты компиляции
+*.bin
+*.hex
+*.elf
+*.map
+*.uf2
+*.o
+*.obj
+*.a
+*.d
+*.lst
+*.su
+
+# Сгенерированные файлы CMake, Ninja и ESP-IDF
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+build.ninja
+.ninja_deps
+.ninja_log
+.bin_timestamp
+local_config.h
+config.env
+flasher_args.json
+flash_args
+flash_*_args
+*-flash_args
+
+# Временные файлы и журналы
+tmp/
+temp/
+*.tmp
+*.temp
+*.log
+*.bak
+*.swp
+*~
 
 # Инструменты и зависимости
 .venv/
