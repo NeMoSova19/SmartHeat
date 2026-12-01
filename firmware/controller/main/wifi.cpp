@@ -7,6 +7,8 @@
 #include "esp_wifi.h"
 #include "local_config.h"
 
+void start_lan_api(esp_netif_t *netif);
+
 namespace {
 constexpr char tag[] = "wifi";
 esp_timer_handle_t reconnect_timer;
@@ -31,6 +33,7 @@ void on_event(void *, esp_event_base_t base, int32_t id, void *data)
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         const auto &event = *static_cast<ip_event_got_ip_t *>(data);
         ESP_LOGI(tag, "Connected, IP " IPSTR, IP2STR(&event.ip_info.ip));
+        start_lan_api(event.esp_netif);
     }
 }
 }

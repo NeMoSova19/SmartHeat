@@ -1,6 +1,6 @@
-idf_component_register(SRCS "main.cpp" "satellites.cpp" "wifi.cpp"
+idf_component_register(SRCS "main.cpp" "satellites.cpp" "wifi.cpp" "lan_api.cpp"
     PRIV_INCLUDE_DIRS "../../common" "${CMAKE_CURRENT_BINARY_DIR}"
-    PRIV_REQUIRES bt esp_event esp_netif esp_timer esp_wifi nvs_flash esp_hw_support spi_flash)
+    PRIV_REQUIRES bt esp_event esp_http_server esp_netif esp_timer esp_wifi json lwip nvs_flash esp_hw_support spi_flash)
 
 set(local_config "{}")
 if(SMARTHEAT_LOCAL_CONFIG)

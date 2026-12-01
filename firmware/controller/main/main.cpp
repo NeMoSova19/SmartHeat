@@ -4,8 +4,8 @@
 #include "esp_flash.h"
 #include "esp_log.h"
 #include "nvs_flash.h"
+#include "satellites.h"
 
-void start_satellite_scan();
 void start_wifi();
 
 extern "C" void app_main()

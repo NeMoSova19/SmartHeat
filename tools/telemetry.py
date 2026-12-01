@@ -1,0 +1,88 @@
+"""Консольный монитор локальной телеметрии SmartHeat."""
+
+import argparse
+from datetime import datetime
+from http.client import HTTPConnection, HTTPException
+from ipaddress import IPv4Address
+import json
+import sys
+import time
+
+
+STATUSES = {
+    "waiting": "ожидание",
+    "fresh": "актуально",
+    "stale": "устарело",
+    "sensor_error": "ошибка датчика",
+}
+
+
+def fetch(controller):
+    connection = HTTPConnection(str(controller), timeout=3)
+    try:
+        connection.request("GET", "/api/v1/telemetry")
+        with connection.getresponse() as response:
+            if response.status != 200:
+                raise ValueError(f"HTTP {response.status}")
+            return json.load(response)["satellites"]
+    finally:
+        connection.close()
+
+
+def display(satellites):
+    print(f"\n{datetime.now():%H:%M:%S}")
+    if not satellites:
+        print("У контроллера нет зарегистрированных спутников.", flush=True)
+        return
+    print(f"{'ID спутника':17}  {'Темп., °C':>9}  {'Влажн., %':>9}  {'Возраст, с':>10}  Состояние")
+    for sensor in satellites:
+        temperature = sensor["temperature_centi_c"]
+        humidity = sensor["humidity_centi_pct"]
+        age = sensor["age_ms"]
+        temperature = "-" if temperature is None else f"{temperature / 100:.2f}"
+        humidity = "-" if humidity is None else f"{humidity / 100:.2f}"
+        age = "-" if age is None else f"{age / 1000:.1f}"
+        status = STATUSES[sensor["status"]]
+        print(f"{sensor['node_id']:17}  {temperature:>9}  {humidity:>9}  {age:>10}  {status}")
+    sys.stdout.flush()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("controller", type=IPv4Address, help="IPv4-адрес ESP32-S3 в домашней сети")
+    parser.add_argument("--once", action="store_true", help="показать один снимок и завершиться")
+    args = parser.parse_args()
+
+    previous = None
+    last_error = None
+    try:
+        while True:
+            try:
+                satellites = fetch(args.controller)
+                current = [
+                    (s["node_id"], s["sequence"], s["status"],
+                     s["temperature_centi_c"], s["humidity_centi_pct"])
+                    for s in satellites
+                ]
+                if current != previous:
+                    display(satellites)
+                previous = current
+                last_error = None
+            except (OSError, HTTPException, ValueError, KeyError, TypeError) as error:
+                message = f"Нет данных от {args.controller}: {error}"
+                if message != last_error:
+                    print(message, file=sys.stderr, flush=True)
+                previous = None
+                last_error = message
+                if args.once:
+                    return 1
+            else:
+                if args.once:
+                    return 0
+            time.sleep(1)
+    except KeyboardInterrupt:
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

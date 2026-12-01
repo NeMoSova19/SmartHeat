@@ -5,11 +5,13 @@
 
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
 #include "host/ble_hs.h"
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
 
 #include "local_config.h"
+#include "satellites.h"
 #include "telemetry.h"
 
 namespace {
@@ -24,6 +26,9 @@ struct LastPacket {
 };
 
 std::array<LastPacket, 16> last_packets;
+// Первый элемент списка ID служебный, показания хранятся только для зарегистрированных узлов.
+std::array<SatelliteReading, std::size(satellite_ids) - 1> readings;
+portMUX_TYPE readings_lock = portMUX_INITIALIZER_UNLOCKED;
 
 bool repeated(const uint8_t *address, uint16_t sequence)
 {
@@ -44,13 +49,6 @@ bool repeated(const uint8_t *address, uint16_t sequence)
     slot->sequence = sequence;
     slot->received_at = now;
     return false;
-}
-
-bool registered(const char *node_id)
-{
-    return std::any_of(std::begin(satellite_ids) + 1, std::end(satellite_ids), [node_id](const char *id) {
-        return std::strcmp(id, node_id) == 0;
-    });
 }
 
 void receive(const ble_gap_disc_desc &report)
@@ -81,10 +79,23 @@ void receive(const ble_gap_disc_desc &report)
     char node_id[18];
     std::snprintf(node_id, sizeof(node_id), "%02X:%02X:%02X:%02X:%02X:%02X",
                   addr[5], addr[4], addr[3], addr[2], addr[1], addr[0]);
-    const bool paired = registered(node_id);
+    const auto first_id = std::begin(satellite_ids) + 1;
+    const auto end_id = std::end(satellite_ids);
+    const auto id = std::find_if(first_id, end_id, [node_id](const char *value) {
+        return std::strcmp(value, node_id) == 0;
+    });
+    const bool paired = id != end_id;
     if (!paired && std::size(satellite_ids) > 1) {
         ESP_LOGI(tag, "discovered node_id=%s rssi=%d", node_id, report.rssi);
         return;
+    }
+    if (paired) {
+        const SatelliteReading reading{
+            esp_timer_get_time(), sequence, temperature, humidity, status == SH_SAMPLE_OK,
+        };
+        portENTER_CRITICAL(&readings_lock);
+        readings[id - first_id] = reading;
+        portEXIT_CRITICAL(&readings_lock);
     }
     const char *registration = paired ? "paired" : "discovered";
     if (status == SH_SAMPLE_SENSOR_ERROR) {
@@ -129,6 +140,14 @@ void run_host(void *)
     nimble_port_run();
     nimble_port_freertos_deinit();
 }
+}
+
+SatelliteReading satellite_reading(std::size_t index)
+{
+    portENTER_CRITICAL(&readings_lock);
+    const auto reading = readings[index];
+    portEXIT_CRITICAL(&readings_lock);
+    return reading;
 }
 
 void start_satellite_scan()
