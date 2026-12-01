@@ -6,7 +6,9 @@ param(
     [ValidateSet('build', 'flash', 'monitor', 'openocd', 'gdb')]
     [string]$Action = 'build',
 
-    [string]$Port
+    [string]$Port,
+
+    [switch]$RelayBench
 )
 
 $ErrorActionPreference = 'Stop'
@@ -31,7 +33,9 @@ function Invoke-Checked {
 
 $source = Join-Path $sourceRoot "firmware\$Board"
 if ($Board -eq 'controller') {
-    $build = Join-Path $localRoot 'esp-build'
+    $buildName = if ($RelayBench) { 'esp-relay-bench-build' } else { 'esp-build' }
+    $relayBenchOption = if ($RelayBench) { 'ON' } else { 'OFF' }
+    $build = Join-Path $localRoot $buildName
     $idf = 'C:\Espressif\frameworks\esp-idf-v5.5.4'
     $env:IDF_TOOLS_PATH = 'C:\Espressif'
 
@@ -45,7 +49,7 @@ if ($Board -eq 'controller') {
         'build' {
             Invoke-Checked cmake @('-G', 'Ninja', '-S', $source, '-B', $build,
                 '-DESP_PLATFORM=1', '-DPYTHON_DEPS_CHECKED=1', "-DPYTHON=$python",
-                "-DSDKCONFIG=$build/sdkconfig",
+                "-DSDKCONFIG=$build/sdkconfig", "-DSMARTHEAT_RELAY_BENCH=$relayBenchOption",
                 "-DSMARTHEAT_LOCAL_CONFIG=$localRoot/controller.local.json")
             Invoke-Checked cmake @('--build', $build)
         }
@@ -68,6 +72,8 @@ if ($Board -eq 'controller') {
     }
     return
 }
+
+if ($RelayBench) { throw 'Relay bench mode is available for the controller only.' }
 
 $build = Join-Path $localRoot 'satellite-build'
 $env:SMARTHEAT_CH592_SDK = Join-Path $localRoot 'ch592-sdk'
