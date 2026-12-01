@@ -1,0 +1,139 @@
+#include <array>
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "host/ble_hs.h"
+#include "nimble/nimble_port.h"
+#include "nimble/nimble_port_freertos.h"
+
+#include "local_config.h"
+#include "telemetry.h"
+
+namespace {
+constexpr char tag[] = "satellites";
+constexpr uint8_t service_uuid[] = {SH_SERVICE_UUID_LE};
+constexpr int64_t duplicate_window_us = 3'000'000;
+
+struct LastPacket {
+    std::array<uint8_t, 6> address{};
+    uint16_t sequence{};
+    int64_t received_at{};
+};
+
+std::array<LastPacket, 16> last_packets;
+
+bool repeated(const uint8_t *address, uint16_t sequence)
+{
+    auto slot = std::find_if(last_packets.begin(), last_packets.end(), [address](const LastPacket &packet) {
+        return packet.received_at != 0 && std::memcmp(packet.address.data(), address, packet.address.size()) == 0;
+    });
+    const int64_t now = esp_timer_get_time();
+    if (slot != last_packets.end() && slot->sequence == sequence &&
+        now - slot->received_at < duplicate_window_us) {
+        return true;
+    }
+    if (slot == last_packets.end()) {
+        slot = std::min_element(last_packets.begin(), last_packets.end(), [](const LastPacket &a, const LastPacket &b) {
+            return a.received_at < b.received_at;
+        });
+    }
+    std::memcpy(slot->address.data(), address, slot->address.size());
+    slot->sequence = sequence;
+    slot->received_at = now;
+    return false;
+}
+
+bool registered(const char *node_id)
+{
+    return std::any_of(std::begin(satellite_ids) + 1, std::end(satellite_ids), [node_id](const char *id) {
+        return std::strcmp(id, node_id) == 0;
+    });
+}
+
+void receive(const ble_gap_disc_desc &report)
+{
+    ble_hs_adv_fields fields{};
+    if (report.event_type != BLE_HCI_ADV_RPT_EVTYPE_NONCONN_IND || report.addr.type != BLE_ADDR_PUBLIC ||
+        ble_hs_adv_parse_fields(&fields, report.data, report.length_data) != 0 ||
+        fields.svc_data_uuid128_len != SH_UUID_BYTES + SH_SAMPLE_BYTES ||
+        std::memcmp(fields.svc_data_uuid128, service_uuid, SH_UUID_BYTES) != 0) {
+        return;
+    }
+
+    const uint8_t *sample = fields.svc_data_uuid128 + SH_UUID_BYTES;
+    const uint8_t status = sample[SH_STATUS_OFFSET];
+    const uint16_t raw_temperature = sh_read_u16(sample + SH_TEMPERATURE_OFFSET);
+    const int temperature = raw_temperature < 0x8000 ? raw_temperature : raw_temperature - 0x10000;
+    const unsigned humidity = sh_read_u16(sample + SH_HUMIDITY_OFFSET);
+    if (sample[SH_VERSION_OFFSET] != SH_VERSION || status > SH_SAMPLE_SENSOR_ERROR ||
+        (status == SH_SAMPLE_OK && (temperature < -4500 || temperature > 13000 || humidity > 10000))) {
+        return;
+    }
+
+    const uint16_t sequence = sh_read_u16(sample + SH_SEQUENCE_OFFSET);
+    const auto &addr = report.addr.val;
+    if (repeated(addr, sequence)) {
+        return;
+    }
+    char node_id[18];
+    std::snprintf(node_id, sizeof(node_id), "%02X:%02X:%02X:%02X:%02X:%02X",
+                  addr[5], addr[4], addr[3], addr[2], addr[1], addr[0]);
+    const bool paired = registered(node_id);
+    if (!paired && std::size(satellite_ids) > 1) {
+        ESP_LOGI(tag, "discovered node_id=%s rssi=%d", node_id, report.rssi);
+        return;
+    }
+    const char *registration = paired ? "paired" : "discovered";
+    if (status == SH_SAMPLE_SENSOR_ERROR) {
+        ESP_LOGW(tag, "%s node_id=%s sequence=%u sensor_error rssi=%d",
+                 registration, node_id, sequence, report.rssi);
+    } else {
+        ESP_LOGI(tag, "%s node_id=%s sequence=%u temperature_centi_c=%d humidity_centi_pct=%u rssi=%d",
+                 registration, node_id, sequence, temperature, humidity, report.rssi);
+    }
+}
+
+void start_scan();
+
+int on_gap(ble_gap_event *event, void *)
+{
+    if (event->type == BLE_GAP_EVENT_DISC) {
+        receive(event->disc);
+    } else if (event->type == BLE_GAP_EVENT_DISC_COMPLETE) {
+        start_scan();
+    }
+    return 0;
+}
+
+void start_scan()
+{
+    uint8_t address_type = 0;
+    int result = ble_hs_id_infer_auto(0, &address_type);
+    if (result == 0) {
+        ble_gap_disc_params config{};
+        config.passive = 1;
+        result = ble_gap_disc(address_type, BLE_HS_FOREVER, &config, on_gap, nullptr);
+    }
+    if (result != 0) {
+        ESP_LOGE(tag, "Scan start failed: %d", result);
+    } else {
+        ESP_LOGI(tag, "BLE scan started, paired IDs: %u", static_cast<unsigned>(std::size(satellite_ids) - 1));
+    }
+}
+
+void run_host(void *)
+{
+    nimble_port_run();
+    nimble_port_freertos_deinit();
+}
+}
+
+void start_satellite_scan()
+{
+    ESP_ERROR_CHECK(nimble_port_init());
+    ble_hs_cfg.sync_cb = start_scan;
+    nimble_port_freertos_init(run_host);
+}

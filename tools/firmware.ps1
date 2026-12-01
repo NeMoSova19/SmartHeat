@@ -44,7 +44,9 @@ if ($Board -eq 'controller') {
     switch ($Action) {
         'build' {
             Invoke-Checked cmake @('-G', 'Ninja', '-S', $source, '-B', $build,
-                '-DESP_PLATFORM=1', '-DPYTHON_DEPS_CHECKED=1', "-DPYTHON=$python")
+                '-DESP_PLATFORM=1', '-DPYTHON_DEPS_CHECKED=1', "-DPYTHON=$python",
+                "-DSDKCONFIG=$build/sdkconfig",
+                "-DSMARTHEAT_LOCAL_CONFIG=$localRoot/controller.local.json")
             Invoke-Checked cmake @('--build', $build)
         }
         'flash' {

@@ -1,0 +1,7 @@
+#pragma once
+
+#include <cstdint>
+
+inline constexpr uint8_t wifi_ssid[] = {@WIFI_SSID@};
+inline constexpr uint8_t wifi_password[] = {@WIFI_PASSWORD@};
+inline constexpr const char *satellite_ids[] = {""@SATELLITE_IDS@};

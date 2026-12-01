@@ -3,8 +3,10 @@
 #include "esp_chip_info.h"
 #include "esp_flash.h"
 #include "esp_log.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
+#include "nvs_flash.h"
+
+void start_satellite_scan();
+void start_wifi();
 
 extern "C" void app_main()
 {
@@ -20,8 +22,7 @@ extern "C" void app_main()
         ESP_LOGW(tag, "Flash size probe failed");
     }
 
-    for (uint32_t tick = 0;; ++tick) {
-        ESP_LOGI(tag, "Controller alive: %" PRIu32, tick);
-        vTaskDelay(pdMS_TO_TICKS(1000));
-    }
+    ESP_ERROR_CHECK(nvs_flash_init());
+    start_satellite_scan();
+    start_wifi();
 }
