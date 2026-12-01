@@ -4,12 +4,17 @@ import argparse
 from datetime import datetime
 from http.client import HTTPException
 from ipaddress import IPv4Address
+import os
+from pathlib import Path
 from queue import Empty, SimpleQueue
+import sqlite3
 from threading import Thread
+import time
 import tkinter as tk
 from tkinter import ttk
 
 from telemetry import STATUSES, fetch_telemetry
+from temperature_history import TemperatureChart, TemperatureHistory
 
 
 HEAT_REASONS = {
@@ -41,14 +46,14 @@ def format_value(value, scale, decimals):
 def show_monitor(controller, names):
     window = tk.Tk()
     window.title("SmartHeat · Монитор датчиков")
-    window.minsize(640, 285)
+    window.minsize(680, 495)
     window.columnconfigure(0, weight=1)
     window.rowconfigure(0, weight=1)
 
     panel = ttk.Frame(window, padding=(20, 16))
     panel.grid(sticky="nsew")
     panel.columnconfigure(0, weight=1)
-    panel.rowconfigure(1, weight=1)
+    panel.rowconfigure(3, weight=1)
     ttk.Label(panel, text="Показания датчиков", font=("Segoe UI", 15, "bold")).grid(
         row=0, column=0, columnspan=2, sticky="w", pady=(0, 12)
     )
@@ -80,9 +85,17 @@ def show_monitor(controller, names):
     heating_panel.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(10, 0))
     ttk.Label(heating_panel, textvariable=heating_status).grid(sticky="w")
 
+    history_path = Path(os.getenv("LOCALAPPDATA") or Path.home()) / "SmartHeat" / "temperature-history.sqlite3"
+    try:
+        history = TemperatureHistory(history_path)
+    except (OSError, sqlite3.Error):
+        history = None
+    chart = TemperatureChart(panel, history, names)
+    chart.grid(row=3, column=0, columnspan=2, sticky="nsew", pady=(10, 0))
+
     connection_status = tk.StringVar(value=f"Подключение к {controller}…")
     ttk.Label(panel, textvariable=connection_status).grid(
-        row=3, column=0, columnspan=2, sticky="w", pady=(10, 0)
+        row=4, column=0, columnspan=2, sticky="w", pady=(10, 0)
     )
 
     row_status = {"sensor_error": "error", "stale": "muted", "waiting": "muted"}
@@ -91,6 +104,7 @@ def show_monitor(controller, names):
     def read_snapshot():
         try:
             snapshot = fetch_telemetry(controller)
+            observed_ms = time.time_ns() // 1_000_000
             rows = {}
             for sensor in snapshot["satellites"]:
                 node_id = sensor["node_id"].upper()
@@ -105,9 +119,9 @@ def show_monitor(controller, names):
                     ),
                     row_status.get(status, ""),
                 )
-            responses.put((rows, format_heating(snapshot.get("heating"))))
+            responses.put((rows, format_heating(snapshot.get("heating")), snapshot["satellites"], observed_ms))
         except (OSError, HTTPException, ValueError, KeyError, TypeError, AttributeError):
-            responses.put((None, "Нет связи с контроллером"))
+            responses.put((None, "Нет связи с контроллером", (), time.time_ns() // 1_000_000))
 
     def update_rows(rows):
         for node_id in table.get_children():
@@ -122,7 +136,7 @@ def show_monitor(controller, names):
 
     def collect_snapshot():
         try:
-            rows, heating = responses.get_nowait()
+            rows, heating, sensors, observed_ms = responses.get_nowait()
         except Empty:
             window.after(100, collect_snapshot)
             return
@@ -138,6 +152,7 @@ def show_monitor(controller, names):
             connection_status.set(f"{controller} · Нет зарегистрированных спутников")
         update_rows(rows)
         heating_status.set(heating)
+        chart.update_history(sensors, observed_ms)
         window.after(1000, request_snapshot)
 
     def request_snapshot():
@@ -149,7 +164,11 @@ def show_monitor(controller, names):
         for node_id, name in names.items()
     })
     request_snapshot()
-    window.mainloop()
+    try:
+        window.mainloop()
+    finally:
+        if history is not None:
+            history.close()
 
 
 def main():
