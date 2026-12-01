@@ -10,6 +10,7 @@
 #include "nimble/nimble_port.h"
 #include "nimble/nimble_port_freertos.h"
 
+#include "heat_control.h"
 #include "local_config.h"
 #include "satellites.h"
 #include "telemetry.h"
@@ -90,12 +91,14 @@ void receive(const ble_gap_disc_desc &report)
         return;
     }
     if (paired) {
+        const auto index = static_cast<std::size_t>(id - first_id);
         const SatelliteReading reading{
             esp_timer_get_time(), sequence, temperature, humidity, status == SH_SAMPLE_OK,
         };
         portENTER_CRITICAL(&readings_lock);
-        readings[id - first_id] = reading;
+        readings[index] = reading;
         portEXIT_CRITICAL(&readings_lock);
+        notify_heat_control(index);
     }
     const char *registration = paired ? "paired" : "discovered";
     if (status == SH_SAMPLE_SENSOR_ERROR) {

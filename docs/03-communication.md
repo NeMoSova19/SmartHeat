@@ -158,6 +158,12 @@ ESP32-S3 обслуживает `GET /api/v1/telemetry` по HTTP на порт�
 При `stale` последнее значение остаётся доступным с указанием возраста.
 При пустом списке зарегистрированных узлов возвращается пустой массив.
 
+Поле `heating` содержит `mode` (`simulation`), булев `requested`, причину
+`reason`, комнатный `node_id` и `setpoint_centi_c`. Причины: `unconfigured`,
+`waiting_for_sample`, `sensor_error`, `stale`, `setpoint_met`, `minimum_off`,
+`below_setpoint`. Без настройки симуляции `node_id` и `setpoint_centi_c`
+равны `null`, а запрос выключен. [Алгоритм симуляции](04-control-algorithm.md#heat-simulation).
+
 ### API приложения и сервера
 
 Предлагаются два соединения с общей схемой команд:

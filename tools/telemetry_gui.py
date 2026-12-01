@@ -9,7 +9,27 @@ from threading import Thread
 import tkinter as tk
 from tkinter import ttk
 
-from telemetry import STATUSES, fetch
+from telemetry import STATUSES, fetch_telemetry
+
+
+HEAT_REASONS = {
+    "unconfigured": "Комнатный датчик не настроен",
+    "waiting_for_sample": "Ожидание комнатного датчика",
+    "sensor_error": "Ошибка комнатного датчика",
+    "stale": "Показание комнатного датчика устарело",
+    "setpoint_met": "Уставка достигнута",
+    "minimum_off": "Минимальная пауза",
+    "below_setpoint": "Температура ниже уставки",
+}
+
+
+def format_heating(heating):
+    if heating is None:
+        return "Нет данных о запросе"
+    requested = "ВКЛ" if heating["requested"] else "ВЫКЛ"
+    setpoint = format_value(heating["setpoint_centi_c"], 100, 2)
+    reason = HEAT_REASONS.get(heating["reason"], heating["reason"])
+    return f"Уставка {setpoint} °C  ·  Запрос {requested}\n{reason}"
 
 
 def format_value(value, scale, decimals):
@@ -21,7 +41,7 @@ def format_value(value, scale, decimals):
 def show_monitor(controller, names):
     window = tk.Tk()
     window.title("SmartHeat · Монитор датчиков")
-    window.minsize(610, 215)
+    window.minsize(640, 285)
     window.columnconfigure(0, weight=1)
     window.rowconfigure(0, weight=1)
 
@@ -55,9 +75,14 @@ def show_monitor(controller, names):
     table.configure(yscrollcommand=scrollbar.set)
     scrollbar.grid(row=1, column=1, sticky="ns")
 
+    heating_status = tk.StringVar(value="Нет данных о запросе")
+    heating_panel = ttk.LabelFrame(panel, text="Симуляция отопления", padding=(10, 5))
+    heating_panel.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(10, 0))
+    ttk.Label(heating_panel, textvariable=heating_status).grid(sticky="w")
+
     connection_status = tk.StringVar(value=f"Подключение к {controller}…")
     ttk.Label(panel, textvariable=connection_status).grid(
-        row=2, column=0, columnspan=2, sticky="w", pady=(10, 0)
+        row=3, column=0, columnspan=2, sticky="w", pady=(10, 0)
     )
 
     row_status = {"sensor_error": "error", "stale": "muted", "waiting": "muted"}
@@ -65,8 +90,9 @@ def show_monitor(controller, names):
 
     def read_snapshot():
         try:
+            snapshot = fetch_telemetry(controller)
             rows = {}
-            for sensor in fetch(controller):
+            for sensor in snapshot["satellites"]:
                 node_id = sensor["node_id"].upper()
                 status = sensor["status"]
                 rows[node_id] = (
@@ -79,9 +105,9 @@ def show_monitor(controller, names):
                     ),
                     row_status.get(status, ""),
                 )
-            responses.put(rows)
+            responses.put((rows, format_heating(snapshot.get("heating"))))
         except (OSError, HTTPException, ValueError, KeyError, TypeError, AttributeError):
-            responses.put(None)
+            responses.put((None, "Нет связи с контроллером"))
 
     def update_rows(rows):
         for node_id in table.get_children():
@@ -96,7 +122,7 @@ def show_monitor(controller, names):
 
     def collect_snapshot():
         try:
-            rows = responses.get_nowait()
+            rows, heating = responses.get_nowait()
         except Empty:
             window.after(100, collect_snapshot)
             return
@@ -111,6 +137,7 @@ def show_monitor(controller, names):
         else:
             connection_status.set(f"{controller} · Нет зарегистрированных спутников")
         update_rows(rows)
+        heating_status.set(heating)
         window.after(1000, request_snapshot)
 
     def request_snapshot():

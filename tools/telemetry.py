@@ -17,16 +17,20 @@ STATUSES = {
 }
 
 
-def fetch(controller):
+def fetch_telemetry(controller):
     connection = HTTPConnection(str(controller), timeout=3)
     try:
         connection.request("GET", "/api/v1/telemetry")
         with connection.getresponse() as response:
             if response.status != 200:
                 raise ValueError(f"HTTP {response.status}")
-            return json.load(response)["satellites"]
+            return json.load(response)
     finally:
         connection.close()
+
+
+def fetch(controller):
+    return fetch_telemetry(controller)["satellites"]
 
 
 def display(satellites):

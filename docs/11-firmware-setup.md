@@ -83,6 +83,17 @@ python .\tools\telemetry.py 192.168.0.78
 
 На Windows [telemetry.bat](../tools/telemetry.bat) принимает те же аргументы.
 
+<a id="heat-simulation-setup"></a>
+
+### Настройка симуляции отопления
+
+В локальный `controller.local.json` добавьте объект `heat_simulation`.
+В `node_id` укажите комнатный спутник из `satellite_ids`, а в
+`setpoint_centi_c` целую уставку в сотых °C. Например, `2350` соответствует
+23,5 °C. После изменения пересоберите и запишите прошивку контроллера.
+В оконном мониторе под таблицей появится уставка, запрос и причина его состояния.
+[Правила расчёта](04-control-algorithm.md#heat-simulation).
+
 <a id="controller-usb"></a>
 
 ## Первый запуск ESP32-S3

@@ -9,13 +9,13 @@
 #include "lwip/inet.h"
 #include "lwip/sockets.h"
 
+#include "heat_control.h"
 #include "local_config.h"
 #include "satellites.h"
 
 namespace {
 constexpr char tag[] = "lan_api";
 constexpr char telemetry_path[] = "/api/v1/telemetry";
-constexpr int64_t fresh_limit_us = 90'000'000;
 
 bool from_home_subnet(httpd_req_t *request)
 {
@@ -53,10 +53,14 @@ bool add_satellite(cJSON *array, std::size_t index)
 {
     const auto reading = satellite_reading(index);
     const bool received = reading.received_at_us != 0;
-    const int64_t age_us = received ? esp_timer_get_time() - reading.received_at_us : 0;
+    const auto now_us = esp_timer_get_time();
+    const int64_t age_us = received ? now_us - reading.received_at_us : 0;
     const char *status = "waiting";
-    if (received) {
-        status = !reading.sensor_ok ? "sensor_error" : age_us > fresh_limit_us ? "stale" : "fresh";
+    switch (reading_status(reading, now_us)) {
+        case ReadingStatus::waiting: break;
+        case ReadingStatus::sensor_error: status = "sensor_error"; break;
+        case ReadingStatus::stale: status = "stale"; break;
+        case ReadingStatus::fresh: status = "fresh"; break;
     }
     auto *entry = cJSON_CreateObject();
     if (!entry || !cJSON_AddItemToArray(array, entry)) {
@@ -77,6 +81,21 @@ bool add_satellite(cJSON *array, std::size_t index)
                 : cJSON_AddNullToObject(entry, "humidity_centi_pct"));
 }
 
+bool add_heating(cJSON *response)
+{
+    auto *heating = cJSON_AddObjectToObject(response, "heating");
+    const auto decision = heat_decision();
+    const bool configured = heat_room_node_id[0] != '\0';
+    return heating &&
+           cJSON_AddStringToObject(heating, "mode", "simulation") &&
+           cJSON_AddBoolToObject(heating, "requested", decision.requested) &&
+           cJSON_AddStringToObject(heating, "reason", heat_reason_name(decision.reason)) &&
+           (configured ? cJSON_AddStringToObject(heating, "node_id", heat_room_node_id)
+                       : cJSON_AddNullToObject(heating, "node_id")) &&
+           (configured ? cJSON_AddNumberToObject(heating, "setpoint_centi_c", heat_setpoint_centi_c)
+                       : cJSON_AddNullToObject(heating, "setpoint_centi_c"));
+}
+
 esp_err_t get_telemetry(httpd_req_t *request)
 {
     if (!from_home_subnet(request)) {
@@ -88,7 +107,7 @@ esp_err_t get_telemetry(httpd_req_t *request)
     for (std::size_t i = 0; i + 1 < std::size(satellite_ids) && ready; ++i) {
         ready = add_satellite(array, i);
     }
-    char *body = ready ? cJSON_PrintUnformatted(response) : nullptr;
+    char *body = ready && add_heating(response) ? cJSON_PrintUnformatted(response) : nullptr;
     cJSON_Delete(response);
     if (!body) {
         return httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR, nullptr);

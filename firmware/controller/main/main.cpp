@@ -3,6 +3,7 @@
 #include "esp_chip_info.h"
 #include "esp_flash.h"
 #include "esp_log.h"
+#include "heat_control.h"
 #include "nvs_flash.h"
 #include "satellites.h"
 
@@ -23,6 +24,7 @@ extern "C" void app_main()
     }
 
     ESP_ERROR_CHECK(nvs_flash_init());
+    start_heat_control();
     start_satellite_scan();
     start_wifi();
 }
