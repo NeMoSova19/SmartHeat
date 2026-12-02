@@ -74,28 +74,31 @@ void record_sample(std::size_t node, const SatelliteReading &reading)
     xSemaphoreGive(lock);
 }
 
-void record_event(EventCode code, uint8_t node, uint8_t reason, const SatelliteReading &reading, int64_t now_us)
+void record_event(EventCode code, uint8_t node, uint8_t reason, const SatelliteReading &reading,
+                  int64_t now_us, int freshness_s)
 {
     if (!now_us) {
         now_us = esp_timer_get_time();
     }
     const EventRecord record{static_cast<uint32_t>(now_us / 1'000'000), current_utc_s(),
-        static_cast<int16_t>(reading.temperature_centi_c), node, code, reason, reading_status(reading, now_us)};
+        static_cast<int16_t>(reading.temperature_centi_c), node, code, reason,
+        reading_status(reading, now_us, freshness_s)};
     xSemaphoreTake(lock, portMAX_DELAY);
     events.append(record);
     xSemaphoreGive(lock);
 }
 
-void check_sensor_events()
+void check_sensor_events(int freshness_s)
 {
     enum class Health { waiting, fresh, error, stale, offline };
     static std::array<Health, node_count> health{};
     static std::array<bool, node_count> cold{};
+    const auto offline_after_us = std::max(300, freshness_s + 30) * 1'000'000LL;
     for (std::size_t index = 0; index < node_count; ++index) {
         const auto reading = satellite_reading(index);
         const auto now = esp_timer_get_time();
-        const auto status = reading_status(reading, now);
-        const auto next = now - reading.received_at_us > 300'000'000 ? Health::offline :
+        const auto status = reading_status(reading, now, freshness_s);
+        const auto next = now - reading.received_at_us > offline_after_us ? Health::offline :
             status == ReadingStatus::fresh ? Health::fresh :
             status == ReadingStatus::sensor_error ? Health::error :
             status == ReadingStatus::stale ? Health::stale : Health::waiting;
@@ -105,12 +108,12 @@ void check_sensor_events()
                 case Health::waiting: break;
                 case Health::fresh:
                     if (health[index] != Health::waiting) {
-                        record_event(EventCode::sensor_recovered, node, 0, reading, now);
+                        record_event(EventCode::sensor_recovered, node, 0, reading, now, freshness_s);
                     }
                     break;
-                case Health::error: record_event(EventCode::sensor_error, node, 0, reading, now); break;
-                case Health::stale: record_event(EventCode::sensor_stale, node, 0, reading, now); break;
-                case Health::offline: record_event(EventCode::node_offline, node, 0, reading, now); break;
+                case Health::error: record_event(EventCode::sensor_error, node, 0, reading, now, freshness_s); break;
+                case Health::stale: record_event(EventCode::sensor_stale, node, 0, reading, now, freshness_s); break;
+                case Health::offline: record_event(EventCode::node_offline, node, 0, reading, now, freshness_s); break;
             }
             health[index] = next;
         }
@@ -118,7 +121,7 @@ void check_sensor_events()
             const bool low = reading.temperature_centi_c < 1500;
             if (low != cold[index]) {
                 record_event(low ? EventCode::low_temperature : EventCode::temperature_recovered,
-                             node, 0, reading, now);
+                             node, 0, reading, now, freshness_s);
                 cold[index] = low;
             }
         }

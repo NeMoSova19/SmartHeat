@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <iterator>
@@ -23,11 +24,25 @@ namespace {
 constexpr char tag[] = "heat_control";
 constexpr char nvs_namespace[] = "heating";
 constexpr char nvs_timings_key[] = "timings_v1";
-constexpr char nvs_settings_key[] = "settings_v1";
+constexpr char nvs_settings_key[] = "settings_v2";
+constexpr char nvs_settings_legacy_key[] = "settings_v1";
 struct StoredHeatSettings {
     int32_t setpoint_centi_c{};
     int32_t hysteresis_centi_c{};
     HeatTimings timings{};
+    int32_t freshness_s{default_freshness_s};
+};
+struct StoredHeatTimingsLegacy {
+    int32_t startup_delay_s{};
+    int32_t minimum_off_s{};
+    int32_t minimum_on_s{};
+
+    HeatTimings timings() const { return {startup_delay_s, minimum_off_s, minimum_on_s}; }
+};
+struct StoredHeatSettingsLegacy {
+    int32_t setpoint_centi_c{};
+    int32_t hysteresis_centi_c{};
+    StoredHeatTimingsLegacy timings{};
 };
 
 constexpr auto relay_pin = GPIO_NUM_21;
@@ -69,12 +84,6 @@ esp_err_t load_record(nvs_handle_t storage, const char *key, Record &record)
     return result == ESP_OK && size != sizeof(record) ? ESP_ERR_NVS_INVALID_LENGTH : result;
 }
 
-bool valid_timings(const HeatTimings &timings)
-{
-    return valid_heat_delay(timings.startup_delay_s) && valid_heat_delay(timings.minimum_off_s) &&
-           valid_heat_delay(timings.minimum_on_s);
-}
-
 void load_settings()
 {
     nvs_handle_t storage{};
@@ -89,21 +98,33 @@ void load_settings()
     StoredHeatSettings saved{};
     const auto result = load_record(storage, nvs_settings_key, saved);
     if (result == ESP_OK && valid_heat_setpoint(saved.setpoint_centi_c) &&
-        valid_heat_hysteresis(saved.hysteresis_centi_c) && valid_timings(saved.timings)) {
+        valid_heat_hysteresis(saved.hysteresis_centi_c) && valid_heat_timings(saved.timings) &&
+        valid_heat_freshness(saved.freshness_s)) {
         current.settings.setpoint_centi_c = saved.setpoint_centi_c;
         current.settings.hysteresis_centi_c = saved.hysteresis_centi_c;
         current.settings.timings = saved.timings;
+        current.settings.freshness_s = saved.freshness_s;
         settings_stored = true;
     } else {
-        if (result != ESP_ERR_NVS_NOT_FOUND) {
-            ESP_LOGW(tag, "Stored heating settings are invalid or unreadable (%s)", esp_err_to_name(result));
-        }
-        HeatTimings legacy{};
-        const auto legacy_result = load_record(storage, nvs_timings_key, legacy);
-        if (legacy_result == ESP_OK && valid_timings(legacy)) {
-            current.settings.timings = legacy;
-        } else if (legacy_result != ESP_ERR_NVS_NOT_FOUND) {
-            ESP_LOGW(tag, "Stored legacy timings are invalid or unreadable (%s)", esp_err_to_name(legacy_result));
+        StoredHeatSettingsLegacy legacy_settings{};
+        const auto legacy_settings_result = load_record(storage, nvs_settings_legacy_key, legacy_settings);
+        const auto converted_timings = legacy_settings.timings.timings();
+        if (legacy_settings_result == ESP_OK && valid_heat_setpoint(legacy_settings.setpoint_centi_c) &&
+            valid_heat_hysteresis(legacy_settings.hysteresis_centi_c) && valid_heat_timings(converted_timings)) {
+            current.settings.setpoint_centi_c = legacy_settings.setpoint_centi_c;
+            current.settings.hysteresis_centi_c = legacy_settings.hysteresis_centi_c;
+            current.settings.timings = converted_timings;
+        } else {
+            if (result != ESP_ERR_NVS_NOT_FOUND || legacy_settings_result != ESP_ERR_NVS_NOT_FOUND) {
+                ESP_LOGW(tag, "Stored heating settings are invalid or unreadable");
+            }
+            StoredHeatTimingsLegacy legacy{};
+            const auto legacy_result = load_record(storage, nvs_timings_key, legacy);
+            if (legacy_result == ESP_OK && valid_heat_timings(legacy.timings())) {
+                current.settings.timings = legacy.timings();
+            } else if (legacy_result != ESP_ERR_NVS_NOT_FOUND) {
+                ESP_LOGW(tag, "Stored legacy timings are invalid or unreadable");
+            }
         }
     }
     nvs_close(storage);
@@ -116,10 +137,11 @@ bool save_settings(const HeatSettings &settings)
     if (settings_stored && settings.setpoint_centi_c == previous.setpoint_centi_c &&
         settings.hysteresis_centi_c == previous.hysteresis_centi_c &&
         timings.startup_delay_s == previous.timings.startup_delay_s &&
-        timings.minimum_off_s == previous.timings.minimum_off_s && timings.minimum_on_s == previous.timings.minimum_on_s) {
+        timings.minimum_off_s == previous.timings.minimum_off_s && timings.minimum_on_s == previous.timings.minimum_on_s &&
+        timings.maximum_on_s == previous.timings.maximum_on_s && settings.freshness_s == previous.freshness_s) {
         return true;
     }
-    const StoredHeatSettings record{settings.setpoint_centi_c, settings.hysteresis_centi_c, timings};
+    const StoredHeatSettings record{settings.setpoint_centi_c, settings.hysteresis_centi_c, timings, settings.freshness_s};
     nvs_handle_t storage{};
     auto result = nvs_open(nvs_namespace, NVS_READWRITE, &storage);
     if (result == ESP_OK) {
@@ -162,7 +184,7 @@ struct Feedback {
     uint32_t sources{};
 };
 
-Feedback control_feedback(const Regulation &settings, int64_t now_us)
+Feedback control_feedback(const Regulation &settings, int64_t now_us, int freshness_s)
 {
     Feedback result{};
     if (settings.strategy == RoomStrategy::single_room) {
@@ -180,7 +202,7 @@ Feedback control_feedback(const Regulation &settings, int64_t now_us)
             continue;
         }
         const auto reading = satellite_reading(index);
-        if (reading_status(reading, now_us) != ReadingStatus::fresh) {
+        if (reading_status(reading, now_us, freshness_s) != ReadingStatus::fresh) {
             continue;
         }
         if (!result.sources || reading.temperature_centi_c < result.reading.temperature_centi_c) {
@@ -227,10 +249,10 @@ void refresh_control()
     const auto previous = state.decision;
     const auto now_us = esp_timer_get_time();
     const auto &params = regulation.settings;
-    const auto feedback = control_feedback(params, now_us);
-    const auto &reading = feedback.reading;
-    const bool fresh = reading_status(reading, now_us) == ReadingStatus::fresh;
     auto settings = current.settings;
+    const auto feedback = control_feedback(params, now_us, settings.freshness_s);
+    const auto &reading = feedback.reading;
+    const bool fresh = reading_status(reading, now_us, settings.freshness_s) == ReadingStatus::fresh;
     settings.setpoint_centi_c = scheduled_setpoint(settings.setpoint_centi_c, current_utc_s());
     const bool configured = room_count > 0 && valid_heat_setpoint(settings.setpoint_centi_c);
     settings.enabled = settings.enabled && configured;
@@ -240,8 +262,7 @@ void refresh_control()
             pid = {};
         }
         const bool blocked = now_us < state.startup_until_us ||
-            (!previous.requested && state.last_off_us >= 0 &&
-             now_us < state.last_off_us + settings.timings.minimum_off_s * heat_second_us);
+            (!previous.requested && state.last_off_us >= 0 && now_us < heat_off_until_us(state, settings.timings));
         pid.update(params, settings.setpoint_centi_c, reading.temperature_centi_c, now_us,
                    blocked || previous.reason == HeatReason::minimum_on);
         pulse = pid.request(params.window_s, settings.timings.minimum_on_s, settings.timings.minimum_off_s, now_us, blocked);
@@ -251,6 +272,10 @@ void refresh_control()
     previous_sources = feedback.sources;
     previous_coldest = feedback.node;
     auto next = evaluate_heat(state, reading, settings, now_us, params.pid ? &pulse : nullptr, maintenance);
+    if (next.reason == HeatReason::maximum_on) {
+        pid.credit_s = 0;
+        pid.window_end_us = pid.pulse_end_us = now_us;
+    }
     if (!configured && !maintenance) {
         next.reason = HeatReason::unconfigured;
     }
@@ -266,16 +291,16 @@ void refresh_control()
     current.node_id = feedback.node >= 0 ? satellite_ids[feedback.node + 1] : nullptr;
     current.requested_permille = params.pid ? static_cast<int>(pid.duty * 1000 + 0.5) : next.requested * 1000;
     current.override_until_utc_s = regulation.override_until_utc_s;
-    run.transitions.record(previous, next, reading, now_us);
+    run.transitions.record(previous, next, reading, now_us, settings.freshness_s);
     const auto node = feedback.node >= 0 ? static_cast<uint8_t>(feedback.node) : no_history_node;
     if (relay_changed) {
         record_event(command ? EventCode::relay_on : EventCode::relay_off, node,
-                     static_cast<uint8_t>(next.reason), reading, now_us);
+                     static_cast<uint8_t>(next.reason), reading, now_us, settings.freshness_s);
     }
     if (configured && (feedback_available != fresh || (!observed_feedback && settings.enabled))) {
         if (fresh || settings.enabled) {
             record_event(fresh ? EventCode::control_temperature_recovered : EventCode::no_control_temperature,
-                         node, static_cast<uint8_t>(next.reason), reading, now_us);
+                         node, static_cast<uint8_t>(next.reason), reading, now_us, settings.freshness_s);
         }
         observed_feedback = true;
         feedback_available = fresh;
@@ -292,12 +317,20 @@ void run_control(void *)
     for (;;) {
         xSemaphoreTake(control_mutex, portMAX_DELAY);
         refresh_control();
+        const auto freshness_s = current.settings.freshness_s;
+        const auto maximum_on_s = current.settings.timings.maximum_on_s;
+        const auto deadline_us = current.decision.requested && maximum_on_s
+            ? active_run().state.last_on_us + maximum_on_s * heat_second_us : 0;
         xSemaphoreGive(control_mutex);
-        check_sensor_events();
+        check_sensor_events(freshness_s);
         ++control_cycles;
         ESP_ERROR_CHECK(esp_task_wdt_reset());
-        // Ошибка и новый замер будят задачу, таймаут проверяет возраст даже без пакетов.
-        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
+        // Проверяем возраст раз в секунду и просыпаемся раньше, если истекает лимит ВКЛ.
+        const auto wait_ms = deadline_us ? std::min<int64_t>(1000, heat_remaining_ms(deadline_us, esp_timer_get_time()))
+                                         : 1000;
+        if (wait_ms > 0) {
+            ulTaskNotifyTake(pdTRUE, std::max<TickType_t>(1, pdMS_TO_TICKS(wait_ms)));
+        }
     }
 }
 }
@@ -315,6 +348,7 @@ const char *heat_reason_name(HeatReason reason)
         case HeatReason::startup_delay: return "startup_delay";
         case HeatReason::minimum_off: return "minimum_off";
         case HeatReason::minimum_on: return "minimum_on";
+        case HeatReason::maximum_on: return "maximum_on";
         case HeatReason::below_setpoint: return "below_setpoint";
         case HeatReason::pid_pulse: return "pid_pulse";
         case HeatReason::pid_idle: return "pid_idle";
@@ -410,6 +444,12 @@ HeatSettingsResult update_heat_settings(const HeatSettingsUpdate &update)
     if (!update.includes_timings) {
         settings.timings = current.settings.timings;
     }
+    settings.timings.maximum_on_s = update.maximum_on_s.value_or(current.settings.timings.maximum_on_s);
+    settings.freshness_s = update.freshness_s.value_or(current.settings.freshness_s);
+    if (!valid_heat_timings(settings.timings) || !valid_heat_freshness(settings.freshness_s)) {
+        xSemaphoreGive(control_mutex);
+        return HeatSettingsResult::invalid_settings;
+    }
     if (!settings.enabled && current.settings.enabled) {
         current.settings.enabled = false;
         refresh_control();
@@ -421,6 +461,9 @@ HeatSettingsResult update_heat_settings(const HeatSettingsUpdate &update)
         refresh_control();
     }
     xSemaphoreGive(control_mutex);
+    if (saved) {
+        notify_heat_control();
+    }
     return saved ? HeatSettingsResult::saved : HeatSettingsResult::storage_failed;
 }
 

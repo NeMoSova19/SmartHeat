@@ -42,7 +42,10 @@ const char *parse_heat_settings(const char *body, std::size_t size, HeatSettings
         return "invalid_json";
     }
     const auto *mode = cJSON_GetObjectItemCaseSensitive(root.get(), "mode");
-    const int count = cJSON_GetArraySize(root.get()) - (mode != nullptr);
+    const auto *maximum_on = cJSON_GetObjectItemCaseSensitive(root.get(), "maximum_on_s");
+    const auto *freshness = cJSON_GetObjectItemCaseSensitive(root.get(), "freshness_s");
+    const int count = cJSON_GetArraySize(root.get()) - (mode != nullptr) -
+                      (maximum_on != nullptr) - (freshness != nullptr);
     if (!cJSON_IsObject(root.get()) || (count != 3 && count != 6)) {
         return "invalid_settings";
     }
@@ -54,7 +57,9 @@ const char *parse_heat_settings(const char *body, std::size_t size, HeatSettings
         !bounded_integer(hysteresis, 0, heat_hysteresis_max_centi_c)) {
         return "invalid_settings";
     }
-    HeatSettingsUpdate parsed{{cJSON_IsTrue(enabled) != 0, setpoint->valueint, hysteresis->valueint}, count == 6, {}};
+    HeatSettingsUpdate parsed{};
+    parsed.settings = {cJSON_IsTrue(enabled) != 0, setpoint->valueint, hysteresis->valueint};
+    parsed.includes_timings = count == 6;
     if (mode) {
         if (!cJSON_IsString(mode)) {
             return "invalid_settings";
@@ -78,6 +83,19 @@ const char *parse_heat_settings(const char *body, std::size_t size, HeatSettings
             return "invalid_settings";
         }
         parsed.settings.timings = {startup->valueint, off->valueint, on->valueint};
+    }
+    if (maximum_on) {
+        if (!bounded_integer(maximum_on, 0, heat_delay_max_s) ||
+            (maximum_on->valueint && maximum_on->valueint < parsed.settings.timings.minimum_on_s)) {
+            return "invalid_settings";
+        }
+        parsed.maximum_on_s = maximum_on->valueint;
+    }
+    if (freshness) {
+        if (!bounded_integer(freshness, heat_freshness_min_s, heat_freshness_max_s)) {
+            return "invalid_settings";
+        }
+        parsed.freshness_s = freshness->valueint;
     }
     update = parsed;
     return nullptr;

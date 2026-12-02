@@ -82,14 +82,14 @@ const char *reading_status_name(ReadingStatus status)
     return "waiting";
 }
 
-bool add_satellite(cJSON *array, std::size_t index)
+bool add_satellite(cJSON *array, std::size_t index, int freshness_s)
 {
     const auto reading = satellite_reading(index);
     const auto config = satellite_config(index);
     const bool received = reading.received_at_us != 0;
     const auto now_us = esp_timer_get_time();
     const int64_t age_us = received ? now_us - reading.received_at_us : 0;
-    const auto status = reading_status(reading, now_us);
+    const auto status = reading_status(reading, now_us, freshness_s);
     auto *entry = cJSON_CreateObject();
     if (!entry || !cJSON_AddItemToArray(array, entry)) {
         cJSON_Delete(entry);
@@ -128,9 +128,12 @@ bool fill_heating(cJSON *heating, const HeatSnapshot &snapshot)
            cJSON_AddNumberToObject(heating, "startup_delay_s", settings.timings.startup_delay_s) &&
            cJSON_AddNumberToObject(heating, "minimum_off_s", settings.timings.minimum_off_s) &&
            cJSON_AddNumberToObject(heating, "minimum_on_s", settings.timings.minimum_on_s) &&
+           cJSON_AddNumberToObject(heating, "maximum_on_s", settings.timings.maximum_on_s) &&
+           cJSON_AddNumberToObject(heating, "freshness_s", settings.freshness_s) &&
            cJSON_AddNumberToObject(heating, "startup_delay_remaining_ms", decision.startup_delay_remaining_ms) &&
            cJSON_AddNumberToObject(heating, "minimum_off_remaining_ms", decision.minimum_off_remaining_ms) &&
            cJSON_AddNumberToObject(heating, "minimum_on_remaining_ms", decision.minimum_on_remaining_ms) &&
+           cJSON_AddNumberToObject(heating, "maximum_on_remaining_ms", decision.maximum_on_remaining_ms) &&
            cJSON_AddStringToObject(heating, "profile", snapshot.profile) &&
            cJSON_AddNumberToObject(heating, "effective_setpoint_centi_c", snapshot.effective_setpoint) &&
            cJSON_AddNumberToObject(heating, "requested_permille", snapshot.requested_permille) &&
@@ -205,11 +208,12 @@ esp_err_t get_telemetry(httpd_req_t *request)
     auto *response = cJSON_CreateObject();
     auto *array = response ? cJSON_AddArrayToObject(response, "satellites") : nullptr;
     bool ready = array != nullptr;
+    const auto heating = heat_snapshot();
     for (std::size_t i = 0; i + 1 < std::size(satellite_ids) && ready; ++i) {
-        ready = add_satellite(array, i);
+        ready = add_satellite(array, i, heating.settings.freshness_s);
     }
     if (ready) {
-        ready = fill_heating(cJSON_AddObjectToObject(response, "heating"), heat_snapshot());
+        ready = fill_heating(cJSON_AddObjectToObject(response, "heating"), heating);
     }
     if (ready) {
         auto *clock = cJSON_AddObjectToObject(response, "clock");
@@ -297,6 +301,8 @@ esp_err_t heating(httpd_req_t *request)
     switch (update_heat_settings(update)) {
         case HeatSettingsResult::saved:
             return send_heating(request, heat_snapshot());
+        case HeatSettingsResult::invalid_settings:
+            return settings_error(request, "400 Bad Request", "invalid_settings");
         case HeatSettingsResult::disable_to_change_mode:
             return settings_error(request, "409 Conflict", "disable_to_change_mode");
         case HeatSettingsResult::maintenance:

@@ -19,9 +19,12 @@ struct SatelliteReading {
 
 enum class ReadingStatus : uint8_t { waiting, sensor_error, stale, fresh };
 
-constexpr ReadingStatus reading_status(const SatelliteReading &reading, int64_t now_us)
+constexpr int default_freshness_s = 90;
+
+constexpr ReadingStatus reading_status(const SatelliteReading &reading, int64_t now_us,
+                                       int freshness_s = default_freshness_s)
 {
-    constexpr int64_t fresh_limit_us = 90'000'000;
+    const int64_t fresh_limit_us = static_cast<int64_t>(freshness_s) * 1'000'000;
     if (!reading.received_at_us) {
         return ReadingStatus::waiting;
     }

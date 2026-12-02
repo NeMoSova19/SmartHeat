@@ -58,8 +58,9 @@ struct HistoryPage {
 void start_history();
 void record_sample(std::size_t node, const SatelliteReading &reading);
 void record_event(EventCode code, uint8_t node = no_history_node, uint8_t reason = 0,
-                  const SatelliteReading &reading = {}, int64_t now_us = 0);
-void check_sensor_events();
+                  const SatelliteReading &reading = {}, int64_t now_us = 0,
+                  int freshness_s = default_freshness_s);
+void check_sensor_events(int freshness_s);
 uint32_t history_boot_id();
 HistoryPage read_history(uint64_t from, SampleRecord *rows);
 HistoryPage read_history(uint64_t from, EventRecord *rows);

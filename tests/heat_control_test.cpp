@@ -147,6 +147,40 @@ constexpr bool test_maintenance_overrides_minimum_on()
            resumed.minimum_off_remaining_ms == 19'000;
 }
 
+constexpr bool test_maximum_on_stops_both_algorithms()
+{
+    const HeatSettings limited{true, 2350, 30, {0, 0, 5, 5}};
+    const bool pid_request = true;
+    for (bool pid : {false, true}) {
+        HeatState state{};
+        const auto *request = pid ? &pid_request : nullptr;
+        const auto first = evaluate_heat(state, sample(second), limited, second, request);
+        const auto before = evaluate_heat(state, sample(5 * second), limited, 6 * second - 1, request);
+        const auto stopped = evaluate_heat(state, sample(6 * second), limited, 6 * second, request);
+        const auto waiting = evaluate_heat(state, sample(6 * second), limited, 6 * second + 1, request);
+        const auto resumed = evaluate_heat(state, sample(7 * second), limited, 7 * second, request);
+        if (!first.requested || first.maximum_on_remaining_ms != 5000 ||
+            !before.requested || before.maximum_on_remaining_ms != 1 ||
+            stopped.requested || stopped.reason != HeatReason::maximum_on || stopped.minimum_off_remaining_ms != 1000 ||
+            waiting.requested || waiting.reason != HeatReason::minimum_off || !resumed.requested) {
+            return false;
+        }
+    }
+    return true;
+}
+
+constexpr bool test_custom_freshness_stops_request()
+{
+    HeatState state{};
+    const HeatSettings custom{true, 2350, 30, {0, 20, 60}, 30};
+    const auto reading = sample(second);
+    const auto first = evaluate_heat(state, reading, custom, second);
+    const auto at_limit = evaluate_heat(state, reading, custom, 31 * second);
+    const auto stale = evaluate_heat(state, reading, custom, 31 * second + 1);
+    return first.requested && at_limit.requested && !stale.requested &&
+           stale.reason == HeatReason::stale && stale.minimum_off_remaining_ms == 20'000;
+}
+
 constexpr bool test_simulated_request_keeps_relay_off()
 {
     HeatState state{};
@@ -186,6 +220,8 @@ static_assert(test_hysteresis());
 static_assert(test_stale_and_recovery());
 static_assert(test_disable_and_sensor_error());
 static_assert(test_maintenance_overrides_minimum_on());
+static_assert(test_maximum_on_stops_both_algorithms());
+static_assert(test_custom_freshness_stops_request());
 static_assert(test_simulated_request_keeps_relay_off());
 static_assert(test_transition_log());
 

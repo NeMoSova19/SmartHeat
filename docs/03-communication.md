@@ -173,8 +173,10 @@ ESP32-S3 обслуживает `GET /api/v1/telemetry` по HTTP на порт�
 | `node_id` | ID выбранного или текущего самого холодного спутника. Для средневзвешенного значения поле равно `null` |
 | `setpoint_centi_c`, `hysteresis_centi_c` | Уставка и гистерезис в сотых долях °C |
 | `startup_delay_s`, `minimum_off_s`, `minimum_on_s` | Пауза при запуске и минимальное время ВЫКЛ и ВКЛ в секундах |
+| `maximum_on_s`, `maximum_on_remaining_ms` | Лимит непрерывного ВКЛ в секундах и остаток в миллисекундах во время запроса |
+| `freshness_s` | Порог возраста показаний в секундах по [правилам свежести](05-safety.md#freshness) |
 | `startup_delay_remaining_ms`, `minimum_off_remaining_ms`, `minimum_on_remaining_ms` | Остатки соответствующих задержек в миллисекундах. Для ВКЛ остаток сообщается, пока задержка удерживает запрос при достигнутой уставке |
-| `reason` | Причина состояния запроса из [алгоритма стенда](04-control-algorithm.md#heat-simulation). Активное ограничение обозначается `startup_delay`, `minimum_off` или `minimum_on` |
+| `reason` | Причина состояния запроса из [алгоритма регулирования](04-control-algorithm.md#heat-simulation). Срабатывание лимита ВКЛ обозначается `maximum_on` |
 | `effective_setpoint_centi_c`, `control_temperature_centi_c` | Действующая уставка и последнее управляющее значение |
 | `profile`, `override_until_utc_s` | Режим уставки и граница временной уставки в Unix-секундах UTC |
 | `requested_permille`, `applied_permille`, `duty_interval_ms` | Расчётная и исполненная доли запроса в тысячных и длина интервала измерения |
@@ -184,8 +186,9 @@ ESP32-S3 обслуживает `GET /api/v1/telemetry` по HTTP на порт�
 `PUT /api/v1/heating` принимает `Content-Type: application/json` и тело до
 256 байт. Обязательны `enabled` (boolean),
 `setpoint_centi_c` (целое от 1500 до 3500) и `hysteresis_centi_c` (целое от
-0 до 100). Все три поля задержек передаются вместе или опускаются, чтобы
-сохранить их текущие значения. Можно передать `mode`. Чтобы сменить режим,
+0 до 100). `startup_delay_s`, `minimum_off_s` и `minimum_on_s` передаются вместе.
+`maximum_on_s` и `freshness_s` можно передать независимо. Пропущенные поля
+сохраняют принятые значения. Можно передать `mode`. Чтобы сменить режим,
 передайте `enabled: false`, затем отдельным запросом включите автоматику.
 Отклонённая смена возвращает 409 `disable_to_change_mode`; включение во время
 обслуживания возвращает 409 `maintenance`. Успешный ответ содержит снимок с принятыми

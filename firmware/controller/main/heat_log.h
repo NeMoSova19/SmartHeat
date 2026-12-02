@@ -15,12 +15,14 @@ struct HeatTransition {
 class HeatTransitionLog {
 public:
     constexpr void record(const HeatDecision &previous, const HeatDecision &next,
-                          const SatelliteReading &reading, int64_t now_us)
+                          const SatelliteReading &reading, int64_t now_us,
+                          int freshness_s = default_freshness_s)
     {
         if (previous.requested == next.requested) {
             return;
         }
-        entries[write_index] = {now_us / 1000, reading.temperature_centi_c, reading_status(reading, now_us),
+        entries[write_index] = {now_us / 1000, reading.temperature_centi_c,
+                                reading_status(reading, now_us, freshness_s),
                                 next.reason, next.requested};
         write_index = (write_index + 1) % entries.size();
         if (count < entries.size()) {

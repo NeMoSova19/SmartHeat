@@ -34,6 +34,7 @@ HEAT_REASONS = {
     "startup_delay": "Пауза после запуска",
     "minimum_off": "Минимальная пауза",
     "minimum_on": "Уставка достигнута · Выключение через",
+    "maximum_on": "Достигнут лимит времени ВКЛ",
     "below_setpoint": "Температура ниже уставки",
     "pid_pulse": "Импульс PID",
     "pid_idle": "Пауза между импульсами PID",
@@ -42,9 +43,11 @@ HEAT_REASONS = {
 SETTINGS_FIELDS = ("enabled", "setpoint_centi_c", "hysteresis_centi_c")
 HEAT_MODES = {"relay_auto": "Управление котлом", "simulation": "Симуляция"}
 TIMING_FIELDS = (
-    ("startup_delay_s", "Пауза после запуска"),
-    ("minimum_off_s", "Мин. время ВЫКЛ"),
-    ("minimum_on_s", "Мин. время ВКЛ"),
+    ("startup_delay_s", "Пауза после запуска", 0, 3600),
+    ("minimum_off_s", "Мин. время ВЫКЛ", 0, 3600),
+    ("minimum_on_s", "Мин. время ВКЛ", 0, 3600),
+    ("maximum_on_s", "Макс. время ВКЛ", 0, 3600),
+    ("freshness_s", "Свежесть данных", 30, 600),
 )
 REMAINING_FIELDS = {
     "startup_delay": "startup_delay_remaining_ms",
@@ -74,11 +77,11 @@ def temperature_input(value, lower, upper, label):
     raise ValueError(f"{label}: введите число от {lower} до {upper} °C с точностью до сотых.")
 
 
-def seconds_input(value, label):
+def seconds_input(value, label, lower, upper):
     value = value.strip()
-    if len(value) <= 4 and value.isdecimal() and int(value) <= 3600:
+    if len(value) <= len(str(upper)) and value.isdecimal() and lower <= int(value) <= upper:
         return int(value)
-    raise ValueError(f"{label}: введите целое число от 0 до 3600 секунд.")
+    raise ValueError(f"{label}: введите целое число от {lower} до {upper} секунд.")
 
 
 class HeatingPanel(ttk.Frame):
@@ -135,15 +138,15 @@ class HeatingPanel(ttk.Frame):
         self.mode_choice.bind("<<ComboboxSelected>>", self.select_mode)
         timing_controls = ttk.Frame(self, style="Surface.TFrame")
         timing_controls.grid(row=4, column=0, columnspan=2, sticky="w", pady=(8, 0))
-        self.timing_values = {key: tk.StringVar() for key, _ in TIMING_FIELDS}
-        self.timing_entries = []
-        for column, (key, label) in enumerate(TIMING_FIELDS):
+        self.timing_values = {key: tk.StringVar() for key, *_ in TIMING_FIELDS}
+        self.timing_entries = {}
+        for column, (key, label, _, _) in enumerate(TIMING_FIELDS):
             ttk.Label(timing_controls, text=f"{label}, с", style="Muted.Surface.TLabel").grid(
                 row=0, column=column, sticky="w", padx=(0, 14))
             entry = ttk.Entry(timing_controls, textvariable=self.timing_values[key], width=12)
             entry.grid(row=1, column=column, sticky="ew", padx=(0, 14))
             entry.bind("<Return>", lambda _event: self.apply())
-            self.timing_entries.append(entry)
+            self.timing_entries[key] = entry
         self.timing_status = ttk.Label(timing_controls, style="Muted.Surface.TLabel")
         self.timing_status.grid(row=1, column=len(TIMING_FIELDS), sticky="w")
         self.feedback = ttk.Label(self, text=" ", style="Muted.Surface.TLabel")
@@ -170,8 +173,8 @@ class HeatingPanel(ttk.Frame):
             widget.state(["!disabled" if editable else "disabled"])
         self.mode_choice.configure(state="readonly" if editable and "mode" in self.applied else "disabled")
         timings_available = self.applied is not None and all(key in self.applied for key in self.timing_values)
-        for widget in self.timing_entries:
-            widget.state(["!disabled" if editable and timings_available else "disabled"])
+        for key, widget in self.timing_entries.items():
+            widget.state(["!disabled" if editable and key in self.applied else "disabled"])
         older_firmware = self.current is not None and self.applied is not None and not timings_available
         self.timing_status.configure(text="Нужна новая прошивка" if older_firmware else "")
         for widget, active in ((self.apply_button, editable and self.dirty),
@@ -222,15 +225,18 @@ class HeatingPanel(ttk.Frame):
             startup_remaining = heating.get("startup_delay_remaining_ms", 0)
             if code != "startup_delay" and startup_remaining > 0:
                 reason += f" · Пауза после запуска ({(startup_remaining + 999) // 1000} с)"
-            style = "Warning" if code in {"stale", "sensor_error"} else "Muted"
+            maximum_remaining = heating.get("maximum_on_remaining_ms", 0)
+            if maximum_remaining > 0:
+                reason += f" · До лимита ВКЛ {(maximum_remaining + 999) // 1000} с"
+            style = "Warning" if code in {"stale", "sensor_error", "maximum_on"} else "Muted"
             self.reason.configure(text=reason, style=f"{style}.Surface.TLabel")
             writable = all(key in heating for key in SETTINGS_FIELDS) and heating["setpoint_centi_c"] is not None
             previous = self.applied
             self.applied = {key: heating[key] for key in SETTINGS_FIELDS} if writable else None
             if writable and heating.get("mode_selectable") and heating.get("mode") in HEAT_MODES:
                 self.applied["mode"] = heating["mode"]
-            if writable and all(key in heating for key in self.timing_values):
-                self.applied.update((key, heating[key]) for key in self.timing_values)
+            if writable:
+                self.applied.update((key, heating[key]) for key in self.timing_values if key in heating)
             if self.applied is None and not self.saving:
                 note = "Эта версия прошивки поддерживает только просмотр" if node_id else "Настройка недоступна"
                 self.set_feedback(note)
@@ -250,9 +256,10 @@ class HeatingPanel(ttk.Frame):
                 "setpoint_centi_c": temperature_input(self.setpoint.get(), 15, 35, "Уставка"),
                 "hysteresis_centi_c": temperature_input(self.hysteresis.get(), 0, 1, "Гистерезис"),
             }
-            if all(key in self.applied for key in self.timing_values):
-                settings.update((key, seconds_input(self.timing_values[key].get(), label))
-                                for key, label in TIMING_FIELDS)
+            settings.update((key, seconds_input(self.timing_values[key].get(), label, lower, upper))
+                            for key, label, lower, upper in TIMING_FIELDS if key in self.applied)
+            if settings.get("maximum_on_s") and settings["maximum_on_s"] < settings.get("minimum_on_s", 0):
+                raise ValueError("Макс. время ВКЛ должно быть не меньше мин. времени ВКЛ.")
         except ValueError as error:
             self.set_feedback(str(error), "Error")
             return
