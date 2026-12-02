@@ -12,8 +12,9 @@ import sqlite3
 from threading import Thread
 import time
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 
+from history_export import DATE_FORMAT, export_history, parse_export_time
 from monitor_theme import ERROR, MUTED, SURFACE, WARNING, configure_theme
 from regulation_gui import RegulationWindow
 from telemetry import (
@@ -286,9 +287,10 @@ class HeatingPanel(ttk.Frame):
 
 
 class TransitionWindow(tk.Toplevel):
-    def __init__(self, parent, controller):
+    def __init__(self, parent, controller, cutoff_ms=None):
         super().__init__(parent)
         self.controller = controller
+        self.cutoff_ms = cutoff_ms
         self.responses = SimpleQueue()
         self.last_entries = None
         self.title("SmartHeat · Журнал переключений")
@@ -332,9 +334,12 @@ class TransitionWindow(tk.Toplevel):
             entries = data["transitions"]
             if not isinstance(entries, list) or not all(0 <= entry["uptime_ms"] <= uptime_ms for entry in entries):
                 raise ValueError("unexpected transition response")
+            boot_ms = observed_ms - uptime_ms
+            entries = [entry for entry in entries
+                       if self.cutoff_ms is None or boot_ms + entry["uptime_ms"] >= self.cutoff_ms]
             rows = []
             for entry in reversed(entries):
-                stamp = datetime.fromtimestamp((observed_ms - uptime_ms + entry["uptime_ms"]) / 1000)
+                stamp = datetime.fromtimestamp((boot_ms + entry["uptime_ms"]) / 1000)
                 temperature = format_value(entry["temperature_centi_c"], 100, 2)
                 if entry["temperature_status"] == "stale":
                     temperature += " (устар.)"
@@ -362,6 +367,91 @@ class TransitionWindow(tk.Toplevel):
         self.next_action = self.after(2000, self.request)
 
 
+class ExportWindow(tk.Toplevel):
+    def __init__(self, parent, database, names, oldest_ms):
+        super().__init__(parent)
+        self.database = database
+        self.names = dict(names)
+        self.responses = SimpleQueue()
+        now = datetime.now()
+        self.scope = tk.StringVar(self, value="all")
+        first = datetime.fromtimestamp(oldest_ms / 1000) if oldest_ms is not None else now
+        self.first = tk.StringVar(self, value=first.strftime(DATE_FORMAT))
+        self.last = tk.StringVar(self, value=now.strftime(DATE_FORMAT))
+        self.title("SmartHeat · Экспорт в Excel")
+        self.transient(parent)
+        self.resizable(False, False)
+        self.configure(background=parent.cget("background"))
+        self.bind("<Escape>", lambda _event: self.destroy())
+
+        panel = ttk.Frame(self, padding=16)
+        panel.grid(sticky="nsew")
+        for row, (value, label) in enumerate((("all", "Вся история"), ("range", "Диапазон времени"))):
+            ttk.Radiobutton(panel, text=label, variable=self.scope, value=value, command=self.update_scope).grid(
+                row=row, column=0, columnspan=2, sticky="w", pady=(0, 5))
+        self.entries = []
+        for row, (label, value) in enumerate((("С", self.first), ("По", self.last)), start=2):
+            ttk.Label(panel, text=label).grid(row=row, column=0, sticky="w", padx=(0, 8))
+            entry = ttk.Entry(panel, textvariable=value, width=25)
+            entry.grid(row=row, column=1, sticky="ew", pady=2)
+            self.entries.append(entry)
+        self.feedback = ttk.Label(panel, wraplength=310, style="Muted.TLabel")
+        self.feedback.grid(row=4, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        self.save_button = ttk.Button(panel, text="Сохранить .xlsx…", command=self.save, style="Accent.TButton")
+        self.save_button.grid(row=5, column=0, columnspan=2, sticky="e", pady=(8, 0))
+        self.update_scope()
+
+    def update_scope(self):
+        for entry in self.entries:
+            entry.state(["!disabled" if self.scope.get() == "range" else "disabled"])
+
+    def save(self):
+        start, end = None, None
+        if self.scope.get() == "range":
+            try:
+                start = parse_export_time(self.first.get())
+                end = parse_export_time(self.last.get(), end=True)
+                if start > end:
+                    raise ValueError("Начало периода должно быть раньше его окончания.")
+            except (ValueError, OverflowError, OSError) as error:
+                self.feedback.configure(text=str(error), style="Error.TLabel")
+                return
+        path = filedialog.asksaveasfilename(
+            parent=self, title="Экспорт истории SmartHeat",
+            initialfile=f"SmartHeat-{datetime.now():%Y-%m-%d}.xlsx",
+            defaultextension=".xlsx", filetypes=(("Книга Excel", "*.xlsx"),),
+        )
+        if not path:
+            return
+        self.save_button.state(["disabled"])
+        self.feedback.configure(text="Экспорт…", style="Muted.TLabel")
+        Thread(target=self.write, args=(path, start, end)).start()
+        self.after(100, self.receive)
+
+    def write(self, path, start, end):
+        try:
+            counts = export_history(self.database, path, self.names, HEAT_REASONS, start, end)
+        except ModuleNotFoundError:
+            self.responses.put((None, "Установите openpyxl из tools/requirements-monitor.txt."))
+        except (OSError, sqlite3.Error, ValueError) as error:
+            self.responses.put((None, f"Не удалось сохранить книгу Excel. {error}"))
+        else:
+            self.responses.put((counts, None))
+
+    def receive(self):
+        try:
+            counts, error = self.responses.get_nowait()
+        except Empty:
+            self.after(100, self.receive)
+            return
+        self.save_button.state(["!disabled"])
+        if error:
+            self.feedback.configure(text=error, style="Error.TLabel")
+        else:
+            samples, events = counts
+            self.feedback.configure(text=f"Сохранено замеров: {samples}. Переключений: {events}.", style="Good.TLabel")
+
+
 class Monitor:
     def __init__(self, window, controller, names, history, chart_type):
         self.window = window
@@ -380,11 +470,13 @@ class Monitor:
         self.names_rows = dict(names)
         self.transition_window = None
         self.regulation_window = None
+        self.export_window = None
+        self.fullscreen = False
         self.satellites = []
 
         window.title("SmartHeat · Монитор датчиков")
-        window.geometry("1030x740")
-        window.minsize(790, 670)
+        window.geometry("1030x820")
+        window.minsize(790, 720)
         configure_theme(window)
         panel = ttk.Frame(window, padding=(18, 13))
         panel.pack(fill="both", expand=True)
@@ -397,6 +489,16 @@ class Monitor:
         ttk.Label(header, text="SmartHeat", style="Title.TLabel").grid(row=0, column=0, sticky="w")
         self.connection = ttk.Label(header, text=f"{controller} · Подключение…", style="Muted.TLabel")
         self.connection.grid(row=0, column=1, sticky="e")
+        export_button = ttk.Button(header, text="Экспорт в Excel", command=self.open_export)
+        export_button.grid(row=0, column=2, padx=(12, 0))
+        if history is None:
+            export_button.state(["disabled"])
+        self.screen_button = ttk.Button(header, width=14, command=self.toggle_fullscreen)
+        self.screen_button.grid(row=0, column=3, padx=(5, 0))
+        ttk.Button(header, text="Закрыть", command=window.destroy).grid(row=0, column=4, padx=(5, 0))
+        window.bind("<F11>", self.toggle_fullscreen)
+        window.bind("<Escape>", self.leave_fullscreen)
+        self.set_fullscreen(True)
 
         sensors = ttk.Frame(panel, style="Surface.TFrame", padding=(12, 7))
         sensors.grid(row=1, column=0, sticky="ew", pady=(0, 10))
@@ -433,9 +535,39 @@ class Monitor:
         selected = self.table.selection()
         self.sensor_id.configure(text=f"ID {selected[0]}" if selected else "")
 
+    def set_fullscreen(self, enabled):
+        self.fullscreen = enabled
+        self.window.attributes("-fullscreen", enabled)
+        self.screen_button.configure(text="В окно" if enabled else "На весь экран")
+
+    def toggle_fullscreen(self, _event=None):
+        self.set_fullscreen(not self.fullscreen)
+
+    def leave_fullscreen(self, _event=None):
+        if self.fullscreen:
+            self.set_fullscreen(False)
+
+    def open_export(self):
+        if self.export_window is not None and self.export_window.winfo_exists():
+            self.export_window.lift()
+            return
+        history = self.chart.history
+        try:
+            oldest = history.oldest_timestamp(str(self.controller), self.chart.node_ids)
+        except sqlite3.Error:
+            messagebox.showerror("SmartHeat", "Не удалось прочитать локальную историю.", parent=self.window)
+            return
+        self.export_window = ExportWindow(self.window, history.path, self.names, oldest)
+
     def open_transitions(self):
         if self.transition_window is None or not self.transition_window.winfo_exists():
-            self.transition_window = TransitionWindow(self.window, self.controller)
+            try:
+                history = self.chart.history
+                cutoff_ms = history.cutoff_ms() if history is not None else None
+            except sqlite3.Error:
+                messagebox.showerror("SmartHeat", "Не удалось прочитать границу истории.", parent=self.window)
+                return
+            self.transition_window = TransitionWindow(self.window, self.controller, cutoff_ms)
         else:
             self.transition_window.lift()
 

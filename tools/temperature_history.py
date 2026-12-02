@@ -1,15 +1,18 @@
 """Локальная история замеров спутников и команд реле."""
 
 from bisect import bisect_left
-from datetime import datetime, timezone
+from collections import deque
+from datetime import datetime
 import math
 from pathlib import Path
 import sqlite3
+from statistics import median
 import time
 import tkinter as tk
 from tkinter import ttk
 
 from matplotlib import dates, ticker
+from matplotlib.backend_bases import MouseButton
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 
@@ -25,6 +28,7 @@ PERIODS = {
     "30 мин": 30 * MINUTE_MS,
     "1 ч": HOUR_MS,
     "6 ч": 6 * HOUR_MS,
+    "12 ч": 12 * HOUR_MS,
     "24 ч": 24 * HOUR_MS,
 }
 COLORS = (ACCENT, "#f2a17e", "#a9baff", "#efcb73", "#e7a5db", "#83d8f0")
@@ -37,11 +41,18 @@ RELAY_STYLES = {
     "RELAY_OFF": ("Запрос ВЫКЛ", ERROR, "v", ":"),
 }
 RELAY_MARKER_Y = 0.05
+SMOOTHING = {
+    "mean_2": ("Среднее 2 мин", 2 * MINUTE_MS, "--", "┄"),
+    "mean_5": ("Среднее 5 мин", 5 * MINUTE_MS, "-.", "┅"),
+    "mean_15": ("Среднее 15 мин", 15 * MINUTE_MS, "-", "━"),
+    "median_5": ("Медиана 5 мин", 5 * MINUTE_MS, ":", "⋯"),
+}
 
 
 class TemperatureHistory:
     def __init__(self, path):
         path = Path(path)
+        self.path = path
         path.parent.mkdir(parents=True, exist_ok=True)
         self.connection = sqlite3.connect(path, timeout=0.25)
         try:
@@ -90,6 +101,37 @@ class TemperatureHistory:
             self.connection.execute("""
                 CREATE INDEX IF NOT EXISTS relay_events_time ON relay_events (controller, occurred_ms)
             """)
+            self.connection.execute("""
+                CREATE TABLE IF NOT EXISTS history_cutoff (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    cutoff_ms INTEGER NOT NULL
+                )
+            """)
+            self.connection.execute("""
+                CREATE TRIGGER IF NOT EXISTS keep_recent_temperatures BEFORE INSERT ON temperatures
+                WHEN NEW.received_ms < (SELECT cutoff_ms FROM history_cutoff WHERE id = 1)
+                BEGIN SELECT RAISE(IGNORE); END
+            """)
+            self.connection.execute("""
+                CREATE TRIGGER IF NOT EXISTS keep_recent_relay_events BEFORE INSERT ON relay_events
+                WHEN NEW.occurred_ms < (SELECT cutoff_ms FROM history_cutoff WHERE id = 1)
+                BEGIN SELECT RAISE(IGNORE); END
+            """)
+
+    def cutoff_ms(self):
+        row = self.connection.execute("SELECT cutoff_ms FROM history_cutoff WHERE id = 1").fetchone()
+        return row[0] if row else None
+
+    def discard_before(self, cutoff_ms):
+        with self.connection:
+            self.connection.execute("""
+                INSERT INTO history_cutoff VALUES (1, ?)
+                ON CONFLICT (id) DO UPDATE SET cutoff_ms = MAX(cutoff_ms, excluded.cutoff_ms)
+            """, (cutoff_ms,))
+            cutoff_ms = self.cutoff_ms()
+            samples = self.connection.execute("DELETE FROM temperatures WHERE received_ms < ?", (cutoff_ms,))
+            events = self.connection.execute("DELETE FROM relay_events WHERE occurred_ms < ?", (cutoff_ms,))
+        return samples.rowcount, events.rowcount
 
     def record(self, sensors, observed_ms):
         samples = [
@@ -111,6 +153,7 @@ class TemperatureHistory:
             WHERE node_id = :node_id AND sequence = :sequence
               AND received_ms BETWEEN :received_ms - 3000 AND :received_ms + 3000
               AND humidity_centi_pct IS NULL AND :humidity IS NOT NULL
+              AND NOT EXISTS (SELECT 1 FROM history_cutoff WHERE cutoff_ms > :received_ms)
         """, params)
         inserted = self.connection.executemany("""
             INSERT OR IGNORE INTO temperatures
@@ -195,9 +238,33 @@ class TemperatureHistory:
         return [row[0] for row in self.connection.execute(
             "SELECT DISTINCT node_id FROM temperatures ORDER BY node_id")]
 
+    def oldest_timestamp(self, controller, node_ids):
+        bounds = [self.connection.execute("SELECT MIN(received_ms) FROM temperatures WHERE node_id = ?",
+                                          (node_id,)).fetchone()[0] for node_id in node_ids]
+        bounds.append(self.connection.execute("SELECT MIN(occurred_ms) FROM relay_events WHERE controller = ?",
+                                              (controller,)).fetchone()[0])
+        return min((stamp for stamp in bounds if stamp is not None), default=None)
+
 
 def history_time_ms(row, boot_ms):
     return row["utc_s"] * 1000 if row["utc_s"] is not None else boot_ms + row["uptime_s"] * 1000
+
+
+def smooth_points(points, window_ms, use_median=False):
+    window = deque()
+    total = 0
+    previous = None
+    for stamp, value in points:
+        if previous is not None and stamp - previous > MAX_GAP_MS:
+            window.clear()
+            total = 0
+        while window and window[0][0] < stamp - window_ms:
+            total -= window.popleft()[1]
+        window.append((stamp, value))
+        total += value
+        smoothed = median(sample for _, sample in window) if use_median else total / len(window)
+        yield stamp, smoothed
+        previous = stamp
 
 
 class TemperatureChart(ttk.Frame):
@@ -210,10 +277,17 @@ class TemperatureChart(ttk.Frame):
         self.metric = "temperature"
         self.node_ids = dict.fromkeys(history.known_nodes() if history else ())
         self.node_ids.update(dict.fromkeys(names))
+        self.smoothing = set()
+        self.smoothing_window = None
+        self.view_end_ms = None
+        self.visible_end_ms = 0
+        self.drag_origin = None
+        self.drag_redraw = None
+        self.drag_moved = False
         self.last_draw_ms = 0
         self.visible_series = {}
         self.hidden = set()
-        self.legend_items = {}
+        self.legend_entries = []
         self.hover_at = None
         self.columnconfigure(0, weight=1)
         self.rowconfigure(1, weight=1)
@@ -232,17 +306,50 @@ class TemperatureChart(ttk.Frame):
         self.period_buttons = {}
         for period in PERIODS:
             button = ttk.Button(selector, text=period, command=lambda value=period: self.select_period(value),
-                                width=7, padding=(8, 4))
+                                width=6, padding=(5, 4))
             button.pack(side="left", padx=(2, 0))
             self.period_buttons[period] = button
 
+        plot = ttk.Frame(self, style="Surface.TFrame")
+        plot.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(5, 0))
+        plot.columnconfigure(0, weight=1)
+        plot.rowconfigure(0, weight=1)
         figure = Figure(figsize=(7, 2.5), facecolor=SURFACE, layout="constrained")
         self.axes = figure.add_subplot()
-        self.canvas = FigureCanvasTkAgg(figure, master=self)
-        self.canvas.get_tk_widget().grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(5, 0))
+        self.canvas = FigureCanvasTkAgg(figure, master=plot)
+        self.canvas.get_tk_widget().grid(row=0, column=0, sticky="nsew")
         self.canvas.mpl_connect("motion_notify_event", self.hover)
         self.canvas.mpl_connect("figure_leave_event", self.clear_hover)
-        self.canvas.mpl_connect("pick_event", self.toggle_series)
+        self.canvas.mpl_connect("button_press_event", self.begin_drag)
+        self.canvas.mpl_connect("button_release_event", self.end_drag)
+        self.canvas.mpl_connect("resize_event", self.configure_time_axis)
+
+        legend = ttk.Frame(plot, style="Surface.TFrame")
+        legend.grid(row=0, column=1, sticky="ns", padx=(6, 0))
+        legend.rowconfigure(1, weight=1)
+        navigation = ttk.Frame(legend, style="Surface.TFrame")
+        navigation.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 4))
+        self.earlier = ttk.Button(navigation, text="‹", width=2, command=lambda: self.move_by(-1))
+        self.latest = ttk.Button(navigation, text="К текущему", command=self.follow_latest)
+        self.later = ttk.Button(navigation, text="›", width=2, command=lambda: self.move_by(1))
+        self.earlier.pack(side="left")
+        self.latest.pack(side="left", fill="x", expand=True, padx=2)
+        self.later.pack(side="left")
+
+        self.legend = tk.Listbox(legend, width=29, height=4, font=("Segoe UI", 9), background=SURFACE, foreground=TEXT,
+                                 selectbackground=CONTROL, selectforeground=TEXT, borderwidth=0,
+                                 highlightthickness=0, exportselection=False, activestyle="none")
+        self.legend.grid(row=1, column=0, sticky="ns")
+        legend_scroll = ttk.Scrollbar(legend, orient="vertical", command=self.legend.yview)
+        legend_scroll.grid(row=1, column=1, sticky="ns")
+        legend_horizontal = ttk.Scrollbar(legend, orient="horizontal", command=self.legend.xview)
+        legend_horizontal.grid(row=2, column=0, sticky="ew")
+        self.legend.configure(yscrollcommand=legend_scroll.set, xscrollcommand=legend_horizontal.set)
+        self.legend.bind("<ButtonRelease-1>", self.toggle_legend_item)
+        self.legend.bind("<space>", self.toggle_legend_item)
+        ttk.Button(legend, text="Сглаживание…", command=self.open_smoothing).grid(
+            row=3, column=0, columnspan=2, sticky="ew", pady=(2, 0))
+
         self.status = tk.StringVar()
         ttk.Label(self, textvariable=self.status, style="Error.Surface.TLabel").grid(
             row=2, column=0, sticky="w")
@@ -250,6 +357,92 @@ class TemperatureChart(ttk.Frame):
         ttk.Label(self, textvariable=self.sync_status, style="Muted.Surface.TLabel").grid(
             row=2, column=1, sticky="e")
         self.select_period(self.period)
+
+    def open_smoothing(self):
+        if self.smoothing_window is not None and self.smoothing_window.winfo_exists():
+            self.smoothing_window.lift()
+            return
+        window = self.smoothing_window = tk.Toplevel(self)
+        window.title("SmartHeat · Сглаживание")
+        window.transient(self.winfo_toplevel())
+        window.resizable(False, False)
+        panel = ttk.Frame(window, padding=12)
+        panel.pack(fill="both", expand=True)
+        ttk.Label(panel, text="Спутник").grid(row=0, column=0, sticky="w", pady=(0, 6))
+        for column, (label, *_style) in enumerate(SMOOTHING.values(), start=1):
+            ttk.Label(panel, text=label).grid(row=0, column=column, padx=8, pady=(0, 6))
+        if not self.node_ids:
+            ttk.Label(panel, text="Нет спутников", style="Muted.TLabel").grid(row=1, column=0, sticky="w")
+        for row, node_id in enumerate(self.node_ids, start=1):
+            ttk.Label(panel, text=self.names.get(node_id, node_id), wraplength=150).grid(
+                row=row, column=0, sticky="w", padx=(0, 12), pady=3)
+            for column, method in enumerate(SMOOTHING, start=1):
+                key = (node_id, method)
+                enabled = tk.BooleanVar(window, value=key in self.smoothing)
+                button = ttk.Checkbutton(
+                    panel, variable=enabled, command=lambda selected=key, value=enabled:
+                    self.set_smoothing(selected, value.get()))
+                button.grid(row=row, column=column)
+        window.bind("<Escape>", lambda _event: window.destroy())
+
+    def set_smoothing(self, key, enabled):
+        if enabled:
+            self.smoothing.add(key)
+        else:
+            self.smoothing.discard(key)
+        self.hidden.discard(key)
+        self.draw()
+
+    def move_by(self, direction):
+        self.view_end_ms = self.visible_end_ms + direction * PERIODS[self.period] // 2
+        self.draw()
+
+    def follow_latest(self):
+        self.view_end_ms = None
+        self.draw()
+
+    def begin_drag(self, event):
+        if event.button == MouseButton.LEFT and event.inaxes == self.axes:
+            self.drag_origin = (event.x, self.visible_end_ms, PERIODS[self.period] / self.axes.bbox.width)
+            self.drag_moved = False
+            self.clear_hover()
+
+    def drag_to(self, event):
+        start_x, end_ms, ms_per_pixel = self.drag_origin
+        if abs(event.x - start_x) >= 3 or self.drag_moved:
+            self.drag_moved = True
+            self.view_end_ms = end_ms - round((event.x - start_x) * ms_per_pixel)
+            if self.drag_redraw is None:
+                self.drag_redraw = self.after(50, self.redraw_drag)
+
+    def redraw_drag(self):
+        self.drag_redraw = None
+        self.draw()
+
+    def end_drag(self, event):
+        if event.button != MouseButton.LEFT or self.drag_origin is None:
+            return
+        if event.x is not None:
+            self.drag_to(event)
+        self.drag_origin = None
+        if self.drag_redraw is not None:
+            self.after_cancel(self.drag_redraw)
+            self.redraw_drag()
+
+    def configure_time_axis(self, _event=None):
+        width = self.canvas.figure.bbox.width
+        max_ticks = max(4, min(10, int(width / 77)))
+        local_time = datetime.now().astimezone().tzinfo
+        locator = dates.AutoDateLocator(tz=local_time, minticks=3, maxticks=max_ticks)
+        formatter = dates.ConciseDateFormatter(
+            locator, tz=local_time,
+            formats=["%Y", "%m.%Y", "%d.%m", "%H:%M", "%H:%M", "%H:%M:%S"],
+            zero_formats=["", "%Y", "%m.%Y", "%d.%m", "%H:%M", "%H:%M:%S"],
+            offset_formats=["", "%Y", "%m.%Y", "%d.%m.%Y", "%d.%m.%Y", "%d.%m.%Y"],
+        )
+        self.axes.xaxis.set_major_locator(locator)
+        self.axes.xaxis.set_major_formatter(formatter)
+        self.axes.xaxis.get_offset_text().set_color(MUTED)
 
     def select_metric(self, metric):
         self.metric_buttons[self.metric].state(["!selected"])
@@ -275,30 +468,41 @@ class TemperatureChart(ttk.Frame):
         previous_count = len(self.node_ids)
         for sensor in sensors:
             self.node_ids.setdefault(sensor["node_id"].upper())
-        if changed or len(self.node_ids) != previous_count or observed_ms - self.last_draw_ms >= 15_000:
+        if self.drag_origin is None and (
+                changed or len(self.node_ids) != previous_count or observed_ms - self.last_draw_ms >= 15_000):
             self.draw()
 
     def history_imported(self):
         self.node_ids.update(dict.fromkeys(self.history.known_nodes()))
-        self.draw()
+        if self.drag_origin is None:
+            self.draw()
 
     def draw(self):
-        end_ms = self.last_draw_ms = time.time_ns() // 1_000_000
-        start_ms = end_ms - PERIODS[self.period]
+        now = self.last_draw_ms = time.time_ns() // 1_000_000
+        duration = PERIODS[self.period]
+        pre_roll_ms = max((SMOOTHING[method][1] for _, method in self.smoothing), default=0)
         try:
             series, events = {}, []
+            oldest = self.history.oldest_timestamp(self.controller, self.node_ids) if self.history else None
+            earliest_end = now if oldest is None else min(now, oldest + duration)
+            end_ms = now if self.view_end_ms is None else min(now, max(earliest_end, self.view_end_ms))
+            self.view_end_ms = None if end_ms == now else end_ms
+            self.visible_end_ms = end_ms
+            start_ms = end_ms - duration
             if self.history is not None:
-                series = self.history.series(self.node_ids, start_ms, end_ms, self.metric)
+                series = self.history.series(self.node_ids, start_ms - pre_roll_ms, end_ms, self.metric)
                 events = self.history.relay_events(self.controller, start_ms, end_ms)
         except sqlite3.Error:
             self.status.set("Не удалось прочитать историю")
             return
+        self.earlier.state(["!disabled" if end_ms > earliest_end else "disabled"])
+        self.later.state(["!disabled" if end_ms < now else "disabled"])
+        self.latest.state(["!disabled" if end_ms < now else "disabled"])
         self.events = events
         self.event_times = [self.date_number(stamp) for stamp, _, _ in events]
         self.status.set("")
         axes = self.axes
         axes.clear()
-        self.legend_items.clear()
         self.visible_series.clear()
         self.hover_at = None
         axes.set_facecolor(SURFACE)
@@ -306,49 +510,30 @@ class TemperatureChart(ttk.Frame):
         for spine in axes.spines.values():
             spine.set_visible(False)
         axes.set_xlim(self.date_number(start_ms), self.date_number(end_ms))
-        have_samples = any(series.values())
+        have_samples = any(points and points[-1][0] >= start_ms for points in series.values())
         if not have_samples:
             message = "История недоступна" if self.history is None else "За этот период пока нет измерений"
             axes.text(0.5, 0.5, message, ha="center", va="center", color=MUTED, transform=axes.transAxes)
-        if not have_samples and not self.events:
-            axes.set_axis_off()
-            self.canvas.draw_idle()
-            return
-
-        axes.set_axis_on()
         if have_samples:
             axes.set_ylabel(METRICS[self.metric][1], color=MUTED)
         axes.grid(axis="y", color=EDGE, linewidth=0.7)
         axes.set_axisbelow(True)
-        locator = dates.AutoDateLocator(minticks=4, maxticks=7, tz=datetime.now().astimezone().tzinfo)
-        axes.xaxis.set_major_locator(locator)
-        axes.xaxis.set_major_formatter(ticker.FuncFormatter(
-            lambda value, _position: dates.num2date(value, timezone.utc).astimezone().strftime("%H:%M")))
+        self.configure_time_axis()
         axes.yaxis.set_major_locator(ticker.MaxNLocator(nbins=5))
         axes.yaxis.set_major_formatter(ticker.FuncFormatter(
             lambda value, _position: f"{value:.2f}".rstrip("0").rstrip(".").replace(".", ",")))
-        handles, ids, values = [], [], []
+        legend, values = [], []
         for index, (node_id, points) in enumerate(series.items()):
-            if not points:
-                continue
-            timestamps, measurements = [], []
-            previous = None
-            for received_ms, value in points:
-                timestamp = self.date_number(received_ms)
-                if previous is not None and received_ms - previous > MAX_GAP_MS:
-                    timestamps.append(timestamp)
-                    measurements.append(math.nan)
-                timestamps.append(timestamp)
-                measurements.append(value / 100)
-                previous = received_ms
-            visible = node_id not in self.hidden
-            line, = axes.plot(timestamps, measurements, color=COLORS[index % len(COLORS)], linewidth=1.6,
-                              marker=".", markersize=4, label=self.names.get(node_id, node_id), visible=visible)
-            handles.append(line)
-            ids.append(node_id)
-            if visible:
-                values.extend(value / 100 for _, value in points)
-                self.visible_series[node_id] = ([self.date_number(ms) for ms, _ in points], points)
+            color = COLORS[index % len(COLORS)]
+            name = self.names.get(node_id, node_id)
+            visible_points = [(stamp, value) for stamp, value in points if stamp >= start_ms]
+            self.draw_series((node_id, "raw"), visible_points, name, color, "-", "•", legend, values)
+            for method, (label, window_ms, linestyle, glyph) in SMOOTHING.items():
+                key = (node_id, method)
+                if key in self.smoothing:
+                    smoothed = [(stamp, value) for stamp, value in smooth_points(points, window_ms, method == "median_5")
+                                if stamp >= start_ms]
+                    self.draw_series(key, smoothed, f"{name} · {label}", color, linestyle, glyph, legend, values)
 
         if values:
             low, high = min(values), max(values)
@@ -363,39 +548,75 @@ class TemperatureChart(ttk.Frame):
             if timestamps:
                 axes.vlines(timestamps, 0, 1, color=color, linestyle=linestyle, linewidth=1,
                             alpha=0.65, transform=transform, zorder=1.5)
-                markers, = axes.plot(timestamps, [RELAY_MARKER_Y] * len(timestamps), linestyle="none", marker=marker,
-                                     markersize=5, color=color, label=label, transform=transform)
-                handles.append(markers)
-        legend = axes.legend(handles=handles, loc="upper left", fontsize=8, ncols=min(3, len(handles)),
-                             facecolor=CONTROL, edgecolor=EDGE, labelcolor=TEXT, framealpha=0.95)
-        for node_id, line, label in zip(ids, legend.get_lines(), legend.get_texts()):
-            for artist in (line, label):
-                artist.set_picker(True)
-                artist.set_alpha(0.4 if node_id in self.hidden else 1)
-                self.legend_items[artist] = node_id
+                axes.plot(timestamps, [RELAY_MARKER_Y] * len(timestamps), linestyle="none", marker=marker,
+                          markersize=5, color=color, label=label, transform=transform)
+                legend.append((None, label, color, "▲" if marker == "^" else "▼"))
+        self.update_legend(legend)
         self.cursor = axes.axvline(0, color=MUTED, linewidth=0.8, linestyle="--", visible=False)
         self.annotation = axes.annotate(
             "", (0, 0), xytext=(10, 12), textcoords="offset points", color=TEXT, fontsize=9,
             bbox={"facecolor": CONTROL, "edgecolor": EDGE, "boxstyle": "square,pad=0.5"}, visible=False)
         self.canvas.draw_idle()
 
+    def draw_series(self, key, points, label, color, linestyle, glyph, legend, values):
+        legend.append((key, label, color, glyph))
+        if key in self.hidden or not points:
+            return
+        timestamps, measurements = [], []
+        previous = None
+        for stamp, value in points:
+            number = self.date_number(stamp)
+            if previous is not None and stamp - previous > MAX_GAP_MS:
+                timestamps.append(number)
+                measurements.append(math.nan)
+            timestamps.append(number)
+            measurements.append(value / 100)
+            previous = stamp
+        raw = key[1] == "raw"
+        self.axes.plot(timestamps, measurements, color=color, linestyle=linestyle, marker="." if raw else None,
+                       linewidth=1.25 if raw else 2.1, alpha=0.7 if raw else 1.0, markersize=4, label=label)
+        values.extend(value / 100 for _, value in points)
+        self.visible_series[key] = ([self.date_number(stamp) for stamp, _ in points], points, label)
+
+    def update_legend(self, entries):
+        if entries != self.legend_entries:
+            top = self.legend.yview()[0]
+            self.legend.delete(0, tk.END)
+            for _, label, _, glyph in entries:
+                self.legend.insert(tk.END, f"{glyph}  {label}")
+            self.legend.yview_moveto(top)
+            self.legend_entries = entries
+        for index, (key, _, color, _) in enumerate(entries):
+            foreground = MUTED if key in self.hidden else color
+            self.legend.itemconfigure(index, foreground=foreground, selectforeground=foreground)
+
     @staticmethod
     def date_number(milliseconds):
         # Matplotlib по умолчанию использует эпоху Unix.
         return milliseconds / 86_400_000
 
-    def toggle_series(self, event):
-        node_id = self.legend_items.get(event.artist)
-        if node_id is not None:
-            self.hidden.symmetric_difference_update((node_id,))
+    def toggle_legend_item(self, event):
+        if not self.legend_entries:
+            return
+        index = self.legend.nearest(event.y) if event.num == 1 else self.legend.index(tk.ACTIVE)
+        box = self.legend.bbox(index)
+        if event.num == 1 and (box is None or event.y >= box[1] + box[3]):
+            return
+        key = self.legend_entries[index][0]
+        if key is not None:
+            self.hidden.symmetric_difference_update((key,))
             self.draw()
 
     def hover(self, event):
+        if self.drag_origin is not None:
+            if event.x is not None:
+                self.drag_to(event)
+            return
         if event.inaxes != self.axes or event.xdata is None or event.ydata is None:
             self.clear_hover()
             return
         nearest = None
-        for node_id, (times, points) in self.visible_series.items():
+        for key, (times, points, label) in self.visible_series.items():
             index = bisect_left(times, event.xdata)
             for i in range(max(0, index - 1), min(len(times), index + 1)):
                 timestamp = times[i]
@@ -405,7 +626,7 @@ class TemperatureChart(ttk.Frame):
                     continue
                 distance = (x - event.x) ** 2 + (y - event.y) ** 2
                 if nearest is None or distance < nearest[0]:
-                    nearest = (distance, node_id, received_ms, timestamp, value)
+                    nearest = (distance, key, label, received_ms, timestamp, value)
         index = bisect_left(self.event_times, event.xdata)
         candidates = range(max(0, index - 1), min(len(self.events), index + 1))
         nearest_event = min(candidates, key=lambda i: abs(self.event_times[i] - event.xdata), default=None)
@@ -422,11 +643,11 @@ class TemperatureChart(ttk.Frame):
         if nearest is None:
             self.clear_hover()
         else:
-            _, node_id, received_ms, timestamp, value = nearest
+            _, key, label, received_ms, timestamp, value = nearest
             stamp = datetime.fromtimestamp(received_ms / 1000).strftime("%d.%m %H:%M:%S")
             formatted = f"{value / 100:.2f}".replace(".", ",")
-            text = f"{self.names.get(node_id, node_id)}\n{stamp}  ·  {formatted} {METRICS[self.metric][1]}"
-            self.show_hover((node_id, received_ms), timestamp, value / 100, text, event)
+            text = f"{label}\n{stamp}  ·  {formatted} {METRICS[self.metric][1]}"
+            self.show_hover((key, received_ms), timestamp, value / 100, text, event)
 
     def show_hover(self, key, timestamp, value, text, event):
         if self.hover_at == key:

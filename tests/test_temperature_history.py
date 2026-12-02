@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from telemetry import fetch_event_history, fetch_sample_history
-from temperature_history import TemperatureHistory
+from temperature_history import MINUTE_MS, TemperatureHistory, smooth_points
 
 
 NODE = "50:F8:AD:00:00:01"
@@ -119,6 +119,35 @@ class TemperatureHistoryTest(unittest.TestCase):
                          [((BASE_UTC_S + 60) * 1000, "RELAY_OFF", "pid_idle"),
                           ((BASE_UTC_S + 90) * 1000, "RELAY_ON", "pid_pulse")])
         self.assertEqual(self.history.relay_events("another-esp", 0, (BASE_UTC_S + 100) * 1000), [])
+
+    def test_cutoff_preserves_boundary_and_prevents_reimport(self):
+        cutoff_ms = BASE_UTC_S * 1000
+        samples = [sample(0, 10, BASE_UTC_S - 1), sample(1, 11, BASE_UTC_S), sample(2, 41, BASE_UTC_S + 30)]
+        events = [{**row, "code": "RELAY_ON", "reason": "pid_pulse"} for row in samples]
+        self.history.import_page("esp", None, page(1, 0, 0, 3, samples), None)
+        self.history.import_page("esp", None, page(1, 0, 0, 3, events), None, "events")
+        self.assertEqual(self.history.discard_before(cutoff_ms), (1, 1))
+
+        reopened = TemperatureHistory(self.path)
+        self.addCleanup(reopened.close)
+        self.assertEqual(reopened.cutoff_ms(), cutoff_ms)
+        self.assertFalse(reopened.import_page("esp", (1, 3), page(2, 0, 0, 1, samples[:1]), None))
+        self.assertFalse(reopened.import_page("esp", (1, 3), page(2, 0, 0, 1, events[:1]), None, "events"))
+        live = {"node_id": NODE, "sequence": 101, "status": "fresh", "age_ms": 1000,
+                "temperature_centi_c": 2210, "humidity_centi_pct": 5500}
+        self.assertFalse(reopened.record([live], cutoff_ms))
+        self.assertEqual(reopened.series([NODE], 0, cutoff_ms + MINUTE_MS)[NODE],
+                         [(cutoff_ms, 2210), (cutoff_ms + 30_000, 2210)])
+        self.assertEqual(reopened.series([NODE], 0, cutoff_ms + MINUTE_MS, "humidity")[NODE], [])
+        relay = reopened.relay_events("esp", 0, cutoff_ms + MINUTE_MS)
+        self.assertEqual([row[0] for row in relay], [cutoff_ms, cutoff_ms + 30_000])
+
+    def test_smoothing_uses_time_windows_and_restarts_after_gap(self):
+        points = [(0, 2100), (30_000, 2500), (90_000, 2200), (150_000, 2300), (250_000, 1900)]
+        self.assertEqual(list(smooth_points(points, 2 * MINUTE_MS)),
+                         [(0, 2100), (30_000, 2300), (90_000, 6800 / 3), (150_000, 7000 / 3), (250_000, 1900)])
+        self.assertEqual(list(smooth_points(points, 5 * MINUTE_MS, use_median=True)),
+                         [(0, 2100), (30_000, 2300), (90_000, 2200), (150_000, 2250), (250_000, 1900)])
 
 
 if __name__ == "__main__":
