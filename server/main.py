@@ -6,9 +6,10 @@ import json
 import os
 import secrets
 import time
+from typing import Literal
 from uuid import uuid4
 
-from fastapi import FastAPI, Header, HTTPException, Response, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Header, HTTPException, Query, Response, WebSocket, WebSocketDisconnect
 import jwt
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -19,6 +20,14 @@ CLIENT_LIFETIME_MS = 30 * 86_400_000
 LIVE_WINDOW_MS = 20_000
 COMMAND_TIMEOUT_S = 5
 ROUTE = "/api/v1"
+READ_OPERATIONS = {"regulation": "get_regulation", "transitions": "get_transitions",
+                   "history": "get_history", "events": "get_events"}
+WRITE_OPERATIONS = {"heating": "set_heating", "regulation": "set_regulation",
+                    "override": "set_override", "satellites": "set_satellite"}
+DEVICE_RESULTS = {"applied", "clock_unavailable", "storage_failed", "settings_storage_failed", "maintenance",
+                  "expired", "schedule_unavailable", "invalid_setpoint", "invalid_settings", "invalid_request",
+                  "unsupported_operation", "disable_to_change_mode", "unconfigured", "unknown_satellite",
+                  "response_failed", "invalid_json"}
 
 
 def now_ms():
@@ -86,12 +95,17 @@ class Enabled(Command):
     enabled: bool = Field(strict=True)
 
 
+class ControllerWrite(Command):
+    payload: dict[str, int | bool | str | None] = Field(max_length=16)
+
+
 @dataclass
 class Device:
     socket: WebSocket
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     pending_id: str | None = None
     pending: asyncio.Future | None = None
+    full_api: bool = False
 
 
 def create_app(store, identity):
@@ -206,7 +220,9 @@ def create_app(store, identity):
     @app.get(ROUTE + "/controllers/{controller_id}/telemetry")
     def telemetry(controller_id: str, authorization: str | None = Header(None)):
         row = controller(controller_id, client(authorization)["owner"])
-        return dict(report(row), telemetry=json.loads(row["snapshot"]) if row["snapshot"] else None)
+        snapshot = json.loads(row["snapshot"]) if row["snapshot"] else None
+        full_api = bool(snapshot and snapshot.pop("full_api", False))
+        return dict(report(row), telemetry=snapshot, full_api=full_api)
 
     @app.get(ROUTE + "/controllers/{controller_id}/history")
     def history(controller_id: str, after_ms: int = 0, authorization: str | None = Header(None)):
@@ -222,58 +238,85 @@ def create_app(store, identity):
             for row in rows
         ]
 
-    async def send_command(controller_id, request_id, message, authorization):
+    async def exchange(controller_id, request_id, message, authorization, *, full_api=False):
         current = client(authorization)
         row = controller(controller_id, current["owner"])
         device = devices.get(controller_id)
         if device is None or not report(row)["online"]:
             raise HTTPException(503, "controller_offline")
+        if full_api and not device.full_api:
+            raise HTTPException(409, "firmware_upgrade_required")
         if device.lock.locked():
             raise HTTPException(409, "controller_busy")
         async with device.lock:
-            with store.open() as db:
-                stored = db.execute(
-                    "INSERT OR IGNORE INTO commands VALUES (?, ?, ?, ?, 'pending')",
-                    (current["id"], request_id, controller_id, now_ms()),
-                )
-                if not stored.rowcount:
-                    raise HTTPException(409, "duplicate_request")
+            if request_id is not None:
+                with store.open() as db:
+                    stored = db.execute(
+                        "INSERT OR IGNORE INTO commands VALUES (?, ?, ?, ?, 'pending')",
+                        (current["id"], request_id, controller_id, now_ms()),
+                    )
+                    if not stored.rowcount:
+                        raise HTTPException(409, "duplicate_request")
             device.pending_id = uuid4().hex
             device.pending = asyncio.get_running_loop().create_future()
-            outcome = "unknown"
+            outcome, data = "unknown", None
             try:
                 await asyncio.wait_for(device.socket.send_json({
                     **message, "id": device.pending_id,
                     "expires_utc_ms": now_ms() + COMMAND_TIMEOUT_S * 1000,
                 }), timeout=1)
-                outcome = await asyncio.wait_for(device.pending, timeout=COMMAND_TIMEOUT_S)
+                outcome, data = await asyncio.wait_for(device.pending, timeout=COMMAND_TIMEOUT_S)
             except (TimeoutError, RuntimeError, OSError, WebSocketDisconnect):
                 pass
             finally:
                 device.pending.cancel()
                 device.pending = None
                 device.pending_id = None
-                with store.open() as db:
-                    db.execute(
-                        "UPDATE commands SET outcome=? WHERE client_id=? AND request_id=?",
-                        (outcome, current["id"], request_id),
-                    )
+                if request_id is not None:
+                    with store.open() as db:
+                        db.execute(
+                            "UPDATE commands SET outcome=? WHERE client_id=? AND request_id=?",
+                            (outcome, current["id"], request_id),
+                        )
         if outcome != "applied":
-            status = 504 if outcome == "unknown" else 409
+            status = 504 if outcome in ("unknown", "response_failed") else 409
             raise HTTPException(status, outcome)
+        if full_api:
+            if not isinstance(data, dict):
+                raise HTTPException(504, "response_failed")
+            return data
         return {"request_id": request_id, "result": outcome}
 
     @app.put(ROUTE + "/controllers/{controller_id}/override")
     async def override(controller_id: str, payload: Override, authorization: str | None = Header(None)):
-        return await send_command(controller_id, payload.request_id, {
+        return await exchange(controller_id, payload.request_id, {
             "type": "set_temporary_setpoint", "setpoint_centi_c": payload.setpoint_centi_c,
         }, authorization)
 
     @app.put(ROUTE + "/controllers/{controller_id}/enabled")
     async def enabled(controller_id: str, payload: Enabled, authorization: str | None = Header(None)):
-        return await send_command(controller_id, payload.request_id, {
+        return await exchange(controller_id, payload.request_id, {
             "type": "set_control_enabled", "enabled": payload.enabled,
         }, authorization)
+
+    @app.get(ROUTE + "/controllers/{controller_id}/full/{resource}")
+    async def read_controller(controller_id: str, resource: Literal["regulation", "transitions", "history", "events"],
+                              cursor: int = Query(0, alias="from", ge=0, le=9_007_199_254_740_991),
+                              authorization: str | None = Header(None)):
+        return await exchange(controller_id, None, {
+            "type": "controller_request", "operation": READ_OPERATIONS[resource], "cursor": cursor,
+        }, authorization, full_api=True)
+
+    @app.put(ROUTE + "/controllers/{controller_id}/full/{resource}")
+    async def write_controller(controller_id: str, resource: Literal["heating", "regulation", "override", "satellites"],
+                               payload: ControllerWrite, authorization: str | None = Header(None)):
+        body = json.dumps(payload.payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if len(body) > 512 or b"\\u0000" in body:
+            raise HTTPException(422, "invalid_settings")
+        return await exchange(controller_id, payload.request_id, {
+            "type": "controller_request", "operation": WRITE_OPERATIONS[resource], "cursor": 0,
+            "payload": payload.payload,
+        }, authorization, full_api=True)
 
     @app.websocket("/ws/device")
     async def device_socket(socket: WebSocket):
@@ -304,12 +347,15 @@ def create_app(store, identity):
                     snapshot = message.get("data")
                     if not isinstance(snapshot, dict) or not isinstance(snapshot.get("satellites"), list):
                         raise ValueError("invalid telemetry")
+                    device.full_api = message.get("full_api") is True
+                    if device.full_api:
+                        snapshot["full_api"] = True
                     store.save_snapshot(controller_id, now_ms(), snapshot)
                 elif (message.get("type") == "result" and device.pending is not None
                       and not device.pending.done() and message.get("id") == device.pending_id):
                     result = message.get("result")
-                    if result in ("applied", "clock_unavailable", "storage_failed", "maintenance", "expired", "schedule_unavailable", "invalid_setpoint", "invalid_settings"):
-                        device.pending.set_result(result)
+                    if isinstance(result, str) and result in DEVICE_RESULTS:
+                        device.pending.set_result((result, message.get("data")))
         except WebSocketDisconnect:
             pass
         except (ValueError, TimeoutError, KeyError):
@@ -317,7 +363,7 @@ def create_app(store, identity):
         finally:
             del devices[controller_id]
             if device.pending is not None and not device.pending.done():
-                device.pending.set_result("unknown")
+                device.pending.set_result(("unknown", None))
 
     return app
 

@@ -215,12 +215,13 @@ class TemperatureHistory:
               for row in rows if row["code"] in RELAY_EVENT_CODES])
         return inserted.rowcount > 0
 
-    def relay_events(self, controller, start_ms, end_ms):
+    def relay_events(self, controller, start_ms, end_ms, *, legacy_controller=None):
         return self.connection.execute("""
-            SELECT occurred_ms, code, reason FROM relay_events
-            WHERE controller = ? AND occurred_ms BETWEEN ? AND ?
+            SELECT MIN(occurred_ms) AS occurred_ms, code, reason FROM relay_events
+            WHERE controller IN (?, ?) AND occurred_ms BETWEEN ? AND ?
+            GROUP BY boot_id, sequence, code, reason
             ORDER BY occurred_ms, boot_id, sequence
-        """, (controller, start_ms, end_ms)).fetchall()
+        """, (controller, legacy_controller, start_ms, end_ms)).fetchall()
 
     def series(self, node_ids, start_ms, end_ms, metric="temperature", *, chart_padding_ms=None):
         column = METRICS[metric][2]
@@ -319,6 +320,7 @@ class TemperatureChart(ttk.Frame):
         self.history = history
         self.names = names
         self.controller = str(controller)
+        self.legacy_controller = None
         self.heat_reasons = heat_reasons
         self.metric = "temperature"
         self.node_ids = dict.fromkeys(history.known_nodes() if history else ())
@@ -563,6 +565,10 @@ class TemperatureChart(ttk.Frame):
         try:
             series, events = {}, []
             oldest = self.history.oldest_timestamp(self.controller, self.node_ids) if self.history else None
+            if self.history is not None and self.legacy_controller is not None:
+                previous = self.history.oldest_timestamp(self.legacy_controller, self.node_ids)
+                if previous is not None:
+                    oldest = min(oldest, previous) if oldest is not None else previous
             earliest_end = now if oldest is None else min(now, oldest + duration)
             end_ms = now if self.view_end_ms is None else min(now, max(earliest_end, self.view_end_ms))
             self.view_end_ms = None if end_ms == now else end_ms
@@ -571,7 +577,8 @@ class TemperatureChart(ttk.Frame):
             if self.history is not None:
                 series = self.history.series(self.node_ids, start_ms, end_ms, self.metric,
                                              chart_padding_ms=pre_roll_ms)
-                events = self.history.relay_events(self.controller, start_ms, end_ms)
+                events = self.history.relay_events(self.controller, start_ms, end_ms,
+                                                   legacy_controller=self.legacy_controller)
         except sqlite3.Error:
             self.status.set("Не удалось прочитать историю")
             return

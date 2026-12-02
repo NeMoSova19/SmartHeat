@@ -256,10 +256,14 @@ API, затем выдаёт отдельный токен установки. �
 | `POST /api/v1/clients` | Регистрация установки по токену Sova ID |
 | `GET /api/v1/clients`, `DELETE /api/v1/clients/{id}` | Список и отзыв установок учётной записи |
 | `GET /api/v1/controllers`, `POST /api/v1/controllers/claim` | Список доступных контроллеров и привязка одноразовым кодом |
-| `GET /api/v1/controllers/{id}/telemetry` | Последний снимок, время получения и состояние связи |
+| `GET /api/v1/controllers/{id}/telemetry` | Последний снимок, время получения, состояние связи и признак `full_api` |
 | `GET /api/v1/controllers/{id}/history?after_ms=…` | До 256 снимков строго после отметки времени |
 | `PUT /api/v1/controllers/{id}/override` | Временная уставка или её отмена |
 | `PUT /api/v1/controllers/{id}/enabled` | Явное включение или отключение автоматики |
+| `GET /api/v1/controllers/{id}/full/regulation` | Настройки регулятора и расписания |
+| `GET /api/v1/controllers/{id}/full/transitions` | Журнал переходов запроса отопления |
+| `GET /api/v1/controllers/{id}/full/history?from=…`, `GET /api/v1/controllers/{id}/full/events?from=…` | Страницы замеров и событий из колец ESP32 |
+| `PUT /api/v1/controllers/{id}/full/{resource}` | Изменение `heating`, `regulation`, `override` или `satellites` |
 
 Для временной уставки клиент передаёт `request_id` и `setpoint_centi_c`.
 Значение `null` отменяет уставку. Сервер посылает команду только контроллеру
@@ -267,9 +271,16 @@ API, затем выдаёт отдельный токен установки. �
 отклоняется. При потере подтверждения результат считается неизвестным,
 а состояние читается заново перед повторной командой.
 
+Маршруты `full` используют `controller_request` по WSS и требуют прошивку
+с `full_api`. При записи тело содержит `request_id` и `payload`. Форматы полей
+и проверки совпадают с [локальным API стенда](#bench-lan-api). Чтение колец
+использует тот же `boot_id` и курсор. Запрос возвращает данные контроллера
+из `result.data`. Обслуживание и OTA в список операций WSS не входят.
+
 На WSS-маршруте `/ws/device` ESP32 использует отдельный ключ контроллера.
 Контроллер ждёт синхронизации часов для проверки TLS и передаёт снимок
-`telemetry` раз в пять секунд. Для команды `set_temporary_setpoint`
+`telemetry` раз в пять секунд. Соединение восстанавливается после обрыва
+и после штатного закрытия сервером. Для команды `set_temporary_setpoint`
 он проверяет срок действия и возвращает `result` после применения
 действующих правил [временной уставки](04-control-algorithm.md#schedule).
 Очереди отложенных команд на сервере нет.

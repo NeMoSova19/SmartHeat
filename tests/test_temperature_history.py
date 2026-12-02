@@ -123,6 +123,16 @@ class TemperatureHistoryTest(unittest.TestCase):
                           ((BASE_UTC_S + 90) * 1000, "RELAY_ON", "pid_pulse")])
         self.assertEqual(self.history.relay_events("another-esp", 0, (BASE_UTC_S + 100) * 1000), [])
 
+    def test_remote_chart_keeps_local_relay_history_without_duplicates(self):
+        on = {"sequence": 0, "uptime_s": 30, "utc_s": BASE_UTC_S, "code": "RELAY_ON", "reason": "pid_pulse"}
+        off = {**on, "sequence": 1, "utc_s": BASE_UTC_S + 10, "code": "RELAY_OFF", "reason": "pid_idle"}
+        self.history.import_page("192.0.2.10", None, page(1, 0, 0, 1, [on]), None, "events")
+        self.history.import_page("remote-esp", None, page(1, 0, 0, 2, [on, off]), None, "events")
+        self.assertEqual(self.history.relay_events("remote-esp", 0, (BASE_UTC_S + 12) * 1000,
+                                                  legacy_controller="192.0.2.10"),
+                         [(BASE_UTC_S * 1000, "RELAY_ON", "pid_pulse"),
+                          ((BASE_UTC_S + 10) * 1000, "RELAY_OFF", "pid_idle")])
+
     def test_cutoff_preserves_boundary_and_prevents_reimport(self):
         cutoff_ms = BASE_UTC_S * 1000
         samples = [sample(0, 10, BASE_UTC_S - 1), sample(1, 11, BASE_UTC_S), sample(2, 41, BASE_UTC_S + 30)]

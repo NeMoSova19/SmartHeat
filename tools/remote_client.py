@@ -21,6 +21,10 @@ CLIENT_ID = "smartheat-desktop"
 CALLBACK_PATH = "/smartheat"
 CALLBACK_PORT = 49155
 KEYRING_SERVICE = "SmartHeat Remote"
+CONTROLLER_RESOURCES = {
+    "heating": "heating", "heating/transitions": "transitions", "regulation": "regulation",
+    "regulation/override": "override", "satellites": "satellites", "history": "history", "events": "events",
+}
 
 
 def configured_server():
@@ -154,3 +158,9 @@ class RemoteClient:
         return self.call(f"controllers/{controller}/override", "PUT", {
             "request_id": uuid4().hex, "setpoint_centi_c": setpoint,
         }, token=token)
+
+    def controller_request(self, controller, resource, method="GET", payload=None, *, token=None):
+        resource, separator, query = resource.partition("?")
+        endpoint = f"controllers/{controller}/full/{CONTROLLER_RESOURCES[resource]}{separator}{query}"
+        body = None if payload is None else {"request_id": uuid4().hex, "payload": payload}
+        return self.call(endpoint, method, body, token=token)

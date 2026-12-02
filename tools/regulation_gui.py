@@ -1,6 +1,7 @@
 """Настройка регулятора и комнатных спутников."""
 
 from decimal import Decimal, InvalidOperation
+from functools import partial
 from http.client import HTTPException
 from queue import Empty, SimpleQueue
 from threading import Thread
@@ -50,12 +51,12 @@ def field_value(text, scale, low, high):
 
 
 class RegulationWindow(tk.Toplevel):
-    def __init__(self, parent, controller, satellites, names):
+    def __init__(self, parent, controller, satellites, names, *, request=None):
         super().__init__(parent)
         self.title("SmartHeat · Регулятор")
         self.resizable(False, False)
         self.transient(parent)
-        self.controller = str(controller)
+        self.request = request or partial(request_json, str(controller))
         self.satellites = {item["node_id"]: item for item in satellites}
         self.nodes = list(self.satellites)
         self.names = names
@@ -136,7 +137,7 @@ class RegulationWindow(tk.Toplevel):
 
         def worker():
             try:
-                result = request_json(self.controller, resource, "GET" if payload is None else "PUT", payload)
+                result = self.request(resource, "GET" if payload is None else "PUT", payload)
             except (OSError, ValueError, HTTPException) as error:
                 self.responses.put((None, error))
             else:

@@ -116,6 +116,52 @@ class RemoteAccessTest(unittest.TestCase):
         self.assertIsNotNone(snapshot["observed_ms"])
         self.assertEqual(self.api.put(path + "/override", json=command, headers=credentials).status_code, 503)
 
+    def test_full_api_passes_ring_and_authenticated_settings(self):
+        _, owner = self.login("owner", "Monitor")
+        _, outsider = self.login("outsider", "External monitor")
+        self.assertEqual(self.claim(owner).status_code, 200)
+        path = f"/api/v1/controllers/{self.device_id}"
+        self.assertEqual(self.api.get(path + "/full/events").status_code, 401)
+        self.assertEqual(self.api.get(path + "/full/events", headers=outsider).status_code, 404)
+        self.assertEqual(self.api.get(path + "/full/ota", headers=owner).status_code, 422)
+        tuning = {"request_id": uuid4().hex, "payload": {"setpoint_centi_c": 2230, "enabled": False}}
+
+        with self.api.websocket_connect("/ws/device", headers={"Authorization": f"Bearer {self.device_key}"}) as ws:
+            ws.send_json({"type": "telemetry", "data": {"satellites": []}})
+            limit = time.monotonic() + 2
+            while not self.api.get(path + "/telemetry", headers=owner).json()["online"]:
+                self.assertLess(time.monotonic(), limit)
+                time.sleep(0.01)
+            self.assertEqual(self.api.get(path + "/full/events", headers=owner).json()["detail"],
+                             "firmware_upgrade_required")
+            ws.send_json({"type": "telemetry", "full_api": True, "data": {"satellites": []}})
+            limit = time.monotonic() + 2
+            while not self.api.get(path + "/telemetry", headers=owner).json()["full_api"]:
+                self.assertLess(time.monotonic(), limit)
+                time.sleep(0.01)
+
+            responses = []
+            action = Thread(target=lambda: responses.append(self.api.get(path + "/full/events?from=7", headers=owner)))
+            action.start()
+            incoming = ws.receive_json()
+            self.assertEqual((incoming["operation"], incoming["cursor"]), ("get_events", 7))
+            page = {"boot_id": 12, "next": 9, "records": [{"code": "RELAY_ON"}, {"code": "RELAY_OFF"}]}
+            ws.send_json({"type": "result", "id": incoming["id"], "result": "applied", "data": page})
+            action.join(timeout=3)
+            self.assertEqual(responses.pop().json(), page)
+
+            self.assertEqual(self.api.put(path + "/full/heating", json=tuning, headers=outsider).status_code, 404)
+            action = Thread(target=lambda: responses.append(self.api.put(path + "/full/heating", json=tuning,
+                                                                         headers=owner)))
+            action.start()
+            incoming = ws.receive_json()
+            self.assertEqual((incoming["operation"], incoming["payload"]), ("set_heating", tuning["payload"]))
+            ws.send_json({"type": "result", "id": incoming["id"], "result": "applied", "data": tuning["payload"]})
+            action.join(timeout=3)
+            self.assertEqual(responses.pop().json(), tuning["payload"])
+            self.assertEqual(self.api.put(path + "/full/heating", json=tuning, headers=owner).json()["detail"],
+                             "duplicate_request")
+
 
 if __name__ == "__main__":
     unittest.main()

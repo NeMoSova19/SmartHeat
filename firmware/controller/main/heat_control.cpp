@@ -382,9 +382,14 @@ RegulationSnapshot regulation_snapshot()
     return snapshot;
 }
 
-bool update_regulation(const Regulation &settings)
+RegulationResult update_regulation(const Regulation &settings, int64_t expires_utc_ms)
 {
     xSemaphoreTake(control_mutex, portMAX_DELAY);
+    if (remote_request_expired(expires_utc_ms) || (expires_utc_ms && maintenance)) {
+        const auto result = maintenance ? RegulationResult::maintenance : RegulationResult::expired;
+        xSemaphoreGive(control_mutex);
+        return result;
+    }
     auto next = regulation;
     const auto &previous = regulation.settings;
     if (!settings.schedule || previous.day_start_min != settings.day_start_min ||
@@ -399,7 +404,7 @@ bool update_regulation(const Regulation &settings)
         refresh_control();
     }
     xSemaphoreGive(control_mutex);
-    return saved;
+    return saved ? RegulationResult::saved : RegulationResult::storage_failed;
 }
 
 OverrideResult update_temperature_override(int centi_c, int64_t expires_utc_ms)
@@ -442,9 +447,13 @@ int64_t read_heat_transitions(HeatTransitionLog &log, HeatMode &mode)
     return uptime_ms;
 }
 
-HeatSettingsResult update_heat_settings(const HeatSettingsUpdate &update)
+HeatSettingsResult update_heat_settings(const HeatSettingsUpdate &update, int64_t expires_utc_ms)
 {
     xSemaphoreTake(control_mutex, portMAX_DELAY);
+    if (remote_request_expired(expires_utc_ms)) {
+        xSemaphoreGive(control_mutex);
+        return HeatSettingsResult::expired;
+    }
     auto settings = update.settings;
     if (!update.allows_mode(current.mode) || (maintenance && settings.enabled)) {
         const auto result = maintenance ? HeatSettingsResult::maintenance : HeatSettingsResult::disable_to_change_mode;

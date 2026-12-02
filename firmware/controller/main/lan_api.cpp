@@ -166,14 +166,20 @@ esp_err_t send_json(httpd_req_t *request, cJSON *response, bool complete)
     return result;
 }
 
-esp_err_t get_heat_transitions(httpd_req_t *request)
+ControllerReply completed(cJSON *data, bool ready)
 {
-    if (!from_home_subnet(request)) {
-        return httpd_resp_send_err(request, HTTPD_403_FORBIDDEN, nullptr);
+    if (!ready) {
+        cJSON_Delete(data);
+        return {nullptr, "response_failed", "500 Internal Server Error"};
     }
+    return {data};
+}
+
+ControllerReply make_heat_transitions()
+{
     const std::unique_ptr<HeatTransitionLog> log(new (std::nothrow) HeatTransitionLog);
     if (!log) {
-        return httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR, nullptr);
+        return completed(nullptr, false);
     }
     HeatMode mode{};
     const auto uptime_ms = read_heat_transitions(*log, mode);
@@ -198,7 +204,7 @@ esp_err_t get_heat_transitions(httpd_req_t *request)
                 (has_temperature ? cJSON_AddNumberToObject(entry, "temperature_centi_c", transition.temperature_centi_c)
                                  : cJSON_AddNullToObject(entry, "temperature_centi_c"));
     }
-    return send_json(request, response, ready);
+    return completed(response, ready);
 }
 
 }
@@ -242,10 +248,10 @@ esp_err_t get_telemetry(httpd_req_t *request)
     return send_json(request, response, response != nullptr);
 }
 
-esp_err_t send_heating(httpd_req_t *request, const HeatSnapshot &snapshot)
+ControllerReply make_heating(const HeatSnapshot &snapshot)
 {
     auto *response = cJSON_CreateObject();
-    return send_json(request, response, fill_heating(response, snapshot));
+    return completed(response, fill_heating(response, snapshot));
 }
 
 esp_err_t settings_error(httpd_req_t *request, const char *status, const char *code)
@@ -292,39 +298,30 @@ bool read_settings_body(httpd_req_t *request, char *body, std::size_t capacity, 
     return true;
 }
 
-esp_err_t heating(httpd_req_t *request)
+ControllerReply apply_heating(const char *body, std::size_t size, int64_t expires)
 {
-    if (!from_home_subnet(request)) {
-        return httpd_resp_send_err(request, HTTPD_403_FORBIDDEN, nullptr);
-    }
-    if (request->method == HTTP_GET) {
-        return send_heating(request, heat_snapshot());
-    }
     if (!satellite_count) {
-        return settings_error(request, "409 Conflict", "unconfigured");
-    }
-    char body[max_settings_body];
-    esp_err_t result{};
-    if (!read_settings_body(request, body, sizeof(body), result)) {
-        return result;
+        return {nullptr, "unconfigured", "409 Conflict"};
     }
     HeatSettingsUpdate update{};
-    if (const char *error = parse_heat_settings(body, request->content_len, update)) {
-        return settings_error(request, "400 Bad Request", error);
+    if (const char *error = parse_heat_settings(body, size, update)) {
+        return {nullptr, error, "400 Bad Request"};
     }
-    switch (update_heat_settings(update)) {
+    switch (update_heat_settings(update, expires)) {
         case HeatSettingsResult::saved:
-            return send_heating(request, heat_snapshot());
+            return make_heating(heat_snapshot());
         case HeatSettingsResult::invalid_settings:
-            return settings_error(request, "400 Bad Request", "invalid_settings");
+            return {nullptr, "invalid_settings", "400 Bad Request"};
         case HeatSettingsResult::disable_to_change_mode:
-            return settings_error(request, "409 Conflict", "disable_to_change_mode");
+            return {nullptr, "disable_to_change_mode", "409 Conflict"};
         case HeatSettingsResult::maintenance:
-            return settings_error(request, "409 Conflict", "maintenance");
+            return {nullptr, "maintenance", "409 Conflict"};
+        case HeatSettingsResult::expired:
+            return {nullptr, "expired", "409 Conflict"};
         case HeatSettingsResult::storage_failed:
-            return settings_error(request, "500 Internal Server Error", "settings_storage_failed");
+            return {nullptr, "settings_storage_failed", "500 Internal Server Error"};
     }
-    return httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR, nullptr);
+    return completed(nullptr, false);
 }
 
 using Json = std::unique_ptr<cJSON, decltype(&cJSON_Delete)>;
@@ -373,7 +370,7 @@ int find_satellite(const char *id)
 
 constexpr const char *strategies[] = {"single_room", "coldest_room", "weighted_average"};
 
-esp_err_t send_regulation(httpd_req_t *request)
+ControllerReply make_regulation()
 {
     const auto snapshot = regulation_snapshot();
     const auto &settings = snapshot.settings;
@@ -398,23 +395,12 @@ esp_err_t send_regulation(httpd_req_t *request)
         (snapshot.override_until_utc_s
             ? cJSON_AddNumberToObject(object, "override_until_utc_s", snapshot.override_until_utc_s)
             : cJSON_AddNullToObject(object, "override_until_utc_s"));
-    return send_json(request, object, ready);
+    return completed(object, ready);
 }
 
-esp_err_t set_regulation(httpd_req_t *request)
+ControllerReply apply_regulation(const char *body, std::size_t size, int64_t expires)
 {
-    if (!from_home_subnet(request)) {
-        return httpd_resp_send_err(request, HTTPD_403_FORBIDDEN, nullptr);
-    }
-    if (request->method == HTTP_GET) {
-        return send_regulation(request);
-    }
-    char body[512];
-    esp_err_t result{};
-    if (!read_settings_body(request, body, sizeof(body), result)) {
-        return result;
-    }
-    auto root = parse_object(body, request->content_len, 13);
+    auto root = parse_object(body, size, 13);
     const auto *pid = cJSON_GetObjectItemCaseSensitive(root.get(), "pid");
     const auto *schedule = cJSON_GetObjectItemCaseSensitive(root.get(), "schedule");
     const auto *strategy = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root.get(), "strategy"));
@@ -432,7 +418,7 @@ esp_err_t set_regulation(httpd_req_t *request)
         !integer(root.get(), "day_centi_c", settings.day_centi_c) ||
         !integer(root.get(), "night_centi_c", settings.night_centi_c) ||
         !integer(root.get(), "utc_offset_min", settings.utc_offset_min)) {
-        return settings_error(request, "400 Bad Request", "invalid_settings");
+        return {nullptr, "invalid_settings", "400 Bad Request"};
     }
     settings.pid = cJSON_IsTrue(pid);
     settings.schedule = cJSON_IsTrue(schedule);
@@ -440,40 +426,37 @@ esp_err_t set_regulation(httpd_req_t *request)
     if (cJSON_IsString(room)) {
         settings.room_index = find_satellite(room->valuestring);
         if (settings.room_index < 0) {
-            return settings_error(request, "404 Not Found", "unknown_satellite");
+            return {nullptr, "unknown_satellite", "404 Not Found"};
         }
     }
     if (!valid_regulation(settings, satellite_count)) {
-        return settings_error(request, "400 Bad Request", "invalid_settings");
+        return {nullptr, "invalid_settings", "400 Bad Request"};
     }
-    return update_regulation(settings) ? send_regulation(request)
-                                      : settings_error(request, "500 Internal Server Error", "settings_storage_failed");
+    switch (update_regulation(settings, expires)) {
+        case RegulationResult::saved: return make_regulation();
+        case RegulationResult::storage_failed: return {nullptr, "settings_storage_failed", "500 Internal Server Error"};
+        case RegulationResult::maintenance: return {nullptr, "maintenance", "409 Conflict"};
+        case RegulationResult::expired: return {nullptr, "expired", "409 Conflict"};
+    }
+    return completed(nullptr, false);
 }
 
-esp_err_t set_override(httpd_req_t *request)
+ControllerReply apply_override(const char *body, std::size_t size, int64_t expires)
 {
-    if (!from_home_subnet(request)) {
-        return httpd_resp_send_err(request, HTTPD_403_FORBIDDEN, nullptr);
-    }
-    char body[max_settings_body];
-    esp_err_t result{};
-    if (!read_settings_body(request, body, sizeof(body), result)) {
-        return result;
-    }
-    const auto root = parse_object(body, request->content_len, 1);
+    const auto root = parse_object(body, size, 1);
     const auto *value = cJSON_GetObjectItemCaseSensitive(root.get(), "setpoint_centi_c");
     int setpoint{};
     if (!cJSON_IsNull(value) && (!integer(root.get(), "setpoint_centi_c", setpoint) || !valid_heat_setpoint(setpoint))) {
-        return settings_error(request, "400 Bad Request", "invalid_settings");
+        return {nullptr, "invalid_settings", "400 Bad Request"};
     }
-    switch (update_temperature_override(setpoint)) {
-        case OverrideResult::saved: return send_regulation(request);
-        case OverrideResult::schedule_unavailable: return settings_error(request, "409 Conflict", "schedule_unavailable");
-        case OverrideResult::storage_failed: return settings_error(request, "500 Internal Server Error", "settings_storage_failed");
-        case OverrideResult::maintenance: return settings_error(request, "409 Conflict", "maintenance");
-        case OverrideResult::expired: return settings_error(request, "409 Conflict", "expired");
+    switch (update_temperature_override(setpoint, expires)) {
+        case OverrideResult::saved: return make_regulation();
+        case OverrideResult::schedule_unavailable: return {nullptr, "schedule_unavailable", "409 Conflict"};
+        case OverrideResult::storage_failed: return {nullptr, "settings_storage_failed", "500 Internal Server Error"};
+        case OverrideResult::maintenance: return {nullptr, "maintenance", "409 Conflict"};
+        case OverrideResult::expired: return {nullptr, "expired", "409 Conflict"};
     }
-    return ESP_FAIL;
+    return completed(nullptr, false);
 }
 
 bool valid_name(const char *name)
@@ -510,38 +493,34 @@ bool valid_name(const char *name)
     return true;
 }
 
-esp_err_t change_satellite(httpd_req_t *request)
+ControllerReply apply_satellite(const char *body, std::size_t size, int64_t expires)
 {
-    if (!from_home_subnet(request)) {
-        return httpd_resp_send_err(request, HTTPD_403_FORBIDDEN, nullptr);
-    }
-    char body[512];
-    esp_err_t result{};
-    if (!read_settings_body(request, body, sizeof(body), result)) {
-        return result;
-    }
-    const auto root = parse_object(body, request->content_len, 4);
+    const auto root = parse_object(body, size, 4);
     const auto *id = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root.get(), "node_id"));
     const auto *name = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root.get(), "name"));
     const auto *room = cJSON_GetObjectItemCaseSensitive(root.get(), "room");
     int weight{};
     if (!id || !name || !valid_name(name) || !cJSON_IsBool(room) ||
         !integer(root.get(), "weight", weight) || weight < 0 || weight > 100) {
-        return settings_error(request, "400 Bad Request", "invalid_settings");
+        return {nullptr, "invalid_settings", "400 Bad Request"};
     }
     const auto index = find_satellite(id);
     if (index < 0) {
-        return settings_error(request, "404 Not Found", "unknown_satellite");
+        return {nullptr, "unknown_satellite", "404 Not Found"};
     }
     SatelliteConfig config{};
     config.room = cJSON_IsTrue(room);
     config.weight = weight;
     std::strcpy(config.name, name);
+    if (remote_request_expired(expires)) {
+        return {nullptr, "expired", "409 Conflict"};
+    }
     if (!save_satellite_config(index, config)) {
-        return settings_error(request, "500 Internal Server Error", "settings_storage_failed");
+        return {nullptr, "settings_storage_failed", "500 Internal Server Error"};
     }
     notify_heat_control();
-    return get_telemetry(request);
+    auto *data = make_telemetry();
+    return completed(data, data != nullptr);
 }
 
 bool add_record(cJSON *object, const SampleRecord &record)
@@ -571,25 +550,8 @@ bool add_record(cJSON *object, const EventRecord &record)
 }
 
 template <typename Record>
-esp_err_t get_history(httpd_req_t *request)
+ControllerReply make_history(uint64_t from)
 {
-    if (!from_home_subnet(request)) {
-        return httpd_resp_send_err(request, HTTPD_403_FORBIDDEN, nullptr);
-    }
-    uint64_t from{};
-    if (httpd_req_get_url_query_len(request)) {
-        char query[80]{};
-        char cursor[24]{};
-        if (httpd_req_get_url_query_str(request, query, sizeof(query)) != ESP_OK ||
-            httpd_query_key_value(query, "from", cursor, sizeof(cursor)) != ESP_OK) {
-            return settings_error(request, "400 Bad Request", "invalid_cursor");
-        }
-        const auto end = cursor + std::strlen(cursor);
-        const auto parsed = std::from_chars(cursor, end, from);
-        if (parsed.ec != std::errc{} || parsed.ptr != end) {
-            return settings_error(request, "400 Bad Request", "invalid_cursor");
-        }
-    }
     Record rows[history_page_size];
     const auto page = read_history(from, rows);
     auto *root = cJSON_CreateObject();
@@ -612,8 +574,124 @@ esp_err_t get_history(httpd_req_t *request)
             (row.utc_s ? cJSON_AddNumberToObject(entry, "utc_s", row.utc_s)
                        : cJSON_AddNullToObject(entry, "utc_s")) && add_record(entry, row);
     }
-    return send_json(request, root, ready);
+    return completed(root, ready);
 }
+
+esp_err_t send_reply(httpd_req_t *request, const ControllerReply &reply)
+{
+    if (reply.error) {
+        return settings_error(request, reply.http_status, reply.error);
+    }
+    return send_json(request, reply.data, true);
+}
+
+esp_err_t get_heat_transitions(httpd_req_t *request)
+{
+    if (!from_home_subnet(request)) {
+        return httpd_resp_send_err(request, HTTPD_403_FORBIDDEN, nullptr);
+    }
+    return send_reply(request, make_heat_transitions());
+}
+
+template <ControllerReply (*Apply)(const char *, std::size_t, int64_t), std::size_t Capacity>
+esp_err_t write_settings(httpd_req_t *request)
+{
+    if (!from_home_subnet(request)) {
+        return httpd_resp_send_err(request, HTTPD_403_FORBIDDEN, nullptr);
+    }
+    char body[Capacity];
+    esp_err_t result{};
+    if (!read_settings_body(request, body, sizeof(body), result)) {
+        return result;
+    }
+    return send_reply(request, Apply(body, request->content_len, 0));
+}
+
+esp_err_t heating(httpd_req_t *request)
+{
+    if (request->method == HTTP_PUT) {
+        return write_settings<apply_heating, max_settings_body>(request);
+    }
+    if (!from_home_subnet(request)) {
+        return httpd_resp_send_err(request, HTTPD_403_FORBIDDEN, nullptr);
+    }
+    return send_reply(request, make_heating(heat_snapshot()));
+}
+
+esp_err_t regulation(httpd_req_t *request)
+{
+    if (request->method == HTTP_PUT) {
+        return write_settings<apply_regulation, 512>(request);
+    }
+    if (!from_home_subnet(request)) {
+        return httpd_resp_send_err(request, HTTPD_403_FORBIDDEN, nullptr);
+    }
+    return send_reply(request, make_regulation());
+}
+
+template <typename Record>
+esp_err_t get_history(httpd_req_t *request)
+{
+    if (!from_home_subnet(request)) {
+        return httpd_resp_send_err(request, HTTPD_403_FORBIDDEN, nullptr);
+    }
+    uint64_t from{};
+    if (httpd_req_get_url_query_len(request)) {
+        char query[80]{};
+        char cursor[24]{};
+        if (httpd_req_get_url_query_str(request, query, sizeof(query)) != ESP_OK ||
+            httpd_query_key_value(query, "from", cursor, sizeof(cursor)) != ESP_OK) {
+            return settings_error(request, "400 Bad Request", "invalid_cursor");
+        }
+        const auto end = cursor + std::strlen(cursor);
+        const auto parsed = std::from_chars(cursor, end, from);
+        if (parsed.ec != std::errc{} || parsed.ptr != end) {
+            return settings_error(request, "400 Bad Request", "invalid_cursor");
+        }
+    }
+    return send_reply(request, make_history<Record>(from));
+}
+}
+
+ControllerReply controller_request(const char *operation, const cJSON *payload,
+                                   uint64_t cursor, int64_t expires_utc_ms)
+{
+    const std::string_view action(operation);
+    if (action == "get_regulation") {
+        return make_regulation();
+    }
+    if (action == "get_transitions") {
+        return make_heat_transitions();
+    }
+    if (action == "get_history") {
+        return make_history<SampleRecord>(cursor);
+    }
+    if (action == "get_events") {
+        return make_history<EventRecord>(cursor);
+    }
+
+    using Apply = ControllerReply (*)(const char *, std::size_t, int64_t);
+    Apply apply = nullptr;
+    if (action == "set_heating") {
+        apply = apply_heating;
+    } else if (action == "set_regulation") {
+        apply = apply_regulation;
+    } else if (action == "set_override") {
+        apply = apply_override;
+    } else if (action == "set_satellite") {
+        apply = apply_satellite;
+    }
+    if (!apply) {
+        return {nullptr, "unsupported_operation", "404 Not Found"};
+    }
+    if (!cJSON_IsObject(payload)) {
+        return {nullptr, "invalid_settings", "400 Bad Request"};
+    }
+    const std::unique_ptr<char, decltype(&cJSON_free)> body(cJSON_PrintUnformatted(payload), &cJSON_free);
+    if (!body) {
+        return completed(nullptr, false);
+    }
+    return apply(body.get(), std::strlen(body.get()), expires_utc_ms);
 }
 
 bool start_lan_api(esp_netif_t *netif)
@@ -633,10 +711,10 @@ bool start_lan_api(esp_netif_t *netif)
             {.uri = heating_path, .method = HTTP_GET, .handler = heating, .user_ctx = netif},
             {.uri = heating_path, .method = HTTP_PUT, .handler = heating, .user_ctx = netif},
             {.uri = transitions_path, .method = HTTP_GET, .handler = get_heat_transitions, .user_ctx = netif},
-            {.uri = regulation_path, .method = HTTP_GET, .handler = set_regulation, .user_ctx = netif},
-            {.uri = regulation_path, .method = HTTP_PUT, .handler = set_regulation, .user_ctx = netif},
-            {.uri = override_path, .method = HTTP_PUT, .handler = set_override, .user_ctx = netif},
-            {.uri = satellite_path, .method = HTTP_PUT, .handler = change_satellite, .user_ctx = netif},
+            {.uri = regulation_path, .method = HTTP_GET, .handler = regulation, .user_ctx = netif},
+            {.uri = regulation_path, .method = HTTP_PUT, .handler = regulation, .user_ctx = netif},
+            {.uri = override_path, .method = HTTP_PUT, .handler = write_settings<apply_override, max_settings_body>, .user_ctx = netif},
+            {.uri = satellite_path, .method = HTTP_PUT, .handler = write_settings<apply_satellite, 512>, .user_ctx = netif},
             {.uri = history_path, .method = HTTP_GET, .handler = get_history<SampleRecord>, .user_ctx = netif},
             {.uri = events_path, .method = HTTP_GET, .handler = get_history<EventRecord>, .user_ctx = netif},
         };

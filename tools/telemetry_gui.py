@@ -3,6 +3,7 @@
 import argparse
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
+from functools import partial
 from http.client import HTTPException
 from ipaddress import IPv4Address
 import os
@@ -295,7 +296,7 @@ class HeatingPanel(ttk.Frame):
             requested = "ВКЛ" if heating.get("requested") else "ВЫКЛ"
             relay = ""
             if automatic:
-                relay = "  ·  Команда реле " + ("ВКЛ" if heating.get("relay_commanded") else "ВЫКЛ")
+                relay = "  ·  Команда реле котла " + ("ВКЛ" if heating.get("relay_commanded") else "ВЫКЛ")
             setpoint = format_value(heating.get("effective_setpoint_centi_c", heating.get("setpoint_centi_c")), 100, 2)
             self.summary.set(f"{name}  ·  Уставка {setpoint} °C  ·  Запрос {requested}{relay}")
             code = heating.get("reason", "")
@@ -399,9 +400,9 @@ class HeatingPanel(ttk.Frame):
 
 
 class TransitionWindow(tk.Toplevel):
-    def __init__(self, parent, controller, cutoff_ms=None):
+    def __init__(self, parent, controller, cutoff_ms=None, *, request=None):
         super().__init__(parent)
-        self.controller = controller
+        self.fetch_transitions = partial(request, "heating/transitions") if request else partial(fetch_heat_transitions, controller)
         self.cutoff_ms = cutoff_ms
         self.responses = SimpleQueue()
         self.last_entries = None
@@ -440,7 +441,7 @@ class TransitionWindow(tk.Toplevel):
 
     def fetch(self):
         try:
-            data = fetch_heat_transitions(self.controller)
+            data = self.fetch_transitions()
             observed_ms = time.time_ns() // 1_000_000
             uptime_ms = data["uptime_ms"]
             entries = data["transitions"]
@@ -569,6 +570,7 @@ class Monitor:
         self.window = window
         self.controller = controller
         self.remote = remote
+        self.full_api = False
         self.remote_id = None
         self.remote_choices = {}
         self.remote_snapshot = None
@@ -582,7 +584,9 @@ class Monitor:
         self.in_flight = False
         self.next_poll = 0
         self.history_responses = SimpleQueue()
+        self.snapshot_history_responses = SimpleQueue()
         self.history_in_flight = False
+        self.snapshot_history_in_flight = False
         self.next_history_poll = dict.fromkeys(HISTORY_SOURCES, 0)
         self.history_status = dict.fromkeys(HISTORY_SOURCES, "")
         self.history_dirty = False
@@ -648,9 +652,15 @@ class Monitor:
         self.sensor_id.grid(row=0, column=0, sticky="e", padx=(0, 4))
         self.table.bind("<<TreeviewSelect>>", self.show_sensor_id)
 
-        self.heating = HeatingPanel(panel, names, self.queue_save, self.open_transitions, self.open_regulation,
-                                    remote=remote is not None)
-        self.heating.grid(row=2, column=0, sticky="ew", pady=(0, 10))
+        self.full_heating = HeatingPanel(panel, names, self.queue_save, self.open_transitions, self.open_regulation)
+        self.full_heating.grid(row=2, column=0, sticky="ew", pady=(0, 10))
+        self.heating = self.full_heating
+        if remote is not None:
+            self.pilot_heating = HeatingPanel(panel, names, self.queue_save, self.open_transitions,
+                                              self.open_regulation, remote=True)
+            self.pilot_heating.grid(row=2, column=0, sticky="ew", pady=(0, 10))
+            self.full_heating.grid_remove()
+            self.heating = self.pilot_heating
         self.chart = chart_type(panel, history, names, controller, HEAT_REASONS)
         self.chart.grid(row=3, column=0, sticky="nsew")
         self.update_rows(None, waiting=True)
@@ -686,6 +696,8 @@ class Monitor:
         self.export_window = ExportWindow(self.window, history.path, self.names, oldest)
 
     def open_transitions(self):
+        if self.remote and not self.full_api:
+            return
         if self.transition_window is None or not self.transition_window.winfo_exists():
             try:
                 history = self.chart.history
@@ -693,15 +705,23 @@ class Monitor:
             except sqlite3.Error:
                 messagebox.showerror("SmartHeat", "Не удалось прочитать границу истории.", parent=self.window)
                 return
-            self.transition_window = TransitionWindow(self.window, self.controller, cutoff_ms)
+            self.transition_window = TransitionWindow(self.window, self.controller, cutoff_ms,
+                                                      request=self.remote_request())
         else:
             self.transition_window.lift()
 
     def open_regulation(self):
+        if self.remote and (not self.full_api or self.heating.current is None):
+            return
         if self.regulation_window is None or not self.regulation_window.winfo_exists():
-            self.regulation_window = RegulationWindow(self.window, self.controller, self.satellites, self.names)
+            self.regulation_window = RegulationWindow(self.window, self.controller, self.satellites, self.names,
+                                                       request=self.remote_request())
         else:
             self.regulation_window.lift()
+
+    def remote_request(self):
+        if self.remote:
+            return partial(self.remote.controller_request, self.remote_id, token=self.remote.token)
 
     def update_rows(self, sensors, waiting=False, *, last_seen=False, elapsed_ms=0):
         if sensors is not None:
@@ -737,7 +757,7 @@ class Monitor:
 
     def queue_save(self, settings):
         if self.remote:
-            self.pending = (self.remote_id, settings, self.remote.token)
+            self.pending = (self.remote_id, settings, self.remote.token, self.full_api)
             self.remote_choice.configure(state="disabled")
         else:
             self.pending = settings
@@ -753,7 +773,7 @@ class Monitor:
         except CONNECTION_ERRORS as error:
             self.responses.put((settings, None, error, time.time_ns() // 1_000_000))
 
-    def remote_network(self, controller, settings, token):
+    def remote_network(self, controller, settings, token, full_api=False):
         data, error = None, None
         try:
             if not token:
@@ -761,11 +781,15 @@ class Monitor:
             if settings is not None:
                 if controller is None:
                     raise ControllerError(404, "controller_not_found")
-                if "enabled" in settings:
+                if full_api:
+                    data = self.remote.controller_request(controller, "heating", "PUT", settings, token=token)
+                    if not isinstance(data, dict):
+                        raise ValueError("missing controller confirmation")
+                elif "enabled" in settings:
                     data = self.remote.set_enabled(controller, settings["enabled"], token=token)
                 else:
                     data = self.remote.override(controller, settings["setpoint_centi_c"], token=token)
-                if data.get("result") != "applied":
+                if not full_api and data.get("result") != "applied":
                     raise ValueError("missing controller confirmation")
             elif controller is None:
                 data = self.remote.call("controllers", token=token)
@@ -784,6 +808,14 @@ class Monitor:
             error = failure
         self.responses.put((controller, settings, token, data, error))
 
+    def switch_heating_panel(self, full_api):
+        if self.full_api == full_api:
+            return
+        self.full_api = full_api
+        self.heating.grid_remove()
+        self.heating = self.full_heating if full_api else self.pilot_heating
+        self.heating.grid()
+
     def select_remote_controller(self):
         choice = self.remote_choices.get(self.remote_choice.get())
         if choice == self.remote_id:
@@ -792,20 +824,40 @@ class Monitor:
         self.remote_snapshot = None
         self.awaiting_snapshot_after_ms = None
         self.chart.controller = choice or self.remote.base
+        self.chart.legacy_controller = (str(self.controller) if choice and self.controller is not None
+                                        and len(self.remote_choices) == 1 else None)
         self.remote_history_cursor = time.time_ns() // 1_000_000 - LAST_DAY_MS
         self.next_remote_history_poll = self.next_poll = 0
+        self.next_history_poll = dict.fromkeys(HISTORY_SOURCES, 0)
+        self.history_status = dict.fromkeys(HISTORY_SOURCES, "")
+        self.history_dirty = False
         self.chart.sync_status.set("")
+        self.chart.draw()
         self.names_rows = {}
         self.satellites = []
-        self.heating.set_feedback("")
-        self.heating.remote_setpoint.set("")
+        for dialog in (self.transition_window, self.regulation_window):
+            if dialog is not None and dialog.winfo_exists():
+                dialog.close()
+        self.full_heating.dirty = False
+        self.full_heating.applied = None
+        self.full_heating.awaiting_confirmation = None
+        self.pilot_heating.remote_setpoint.set("")
+        for panel in (self.full_heating, self.pilot_heating):
+            panel.set_feedback("")
+            panel.update_heating(None)
+        self.switch_heating_panel(False)
         self.show_remote_snapshot(None, "Подключение…")
 
     def receive_remote(self, controller, settings, token, data, error):
         self.next_poll = time.monotonic() + (5 if settings is None else 0)
         if settings is not None:
             self.remote_choice.configure(state="readonly")
-            self.heating.finish_remote(settings, error)
+            if self.full_api:
+                if isinstance(error, ControllerError) and error.status == 504:
+                    error = OSError(str(error))
+                self.heating.finish_save(settings, data, error)
+            else:
+                self.heating.finish_remote(settings, error)
             if self.remote_snapshot is not None:
                 self.awaiting_snapshot_after_ms = self.remote_snapshot["observed_ms"]
         if token != self.remote.token or controller != self.remote_id:
@@ -839,6 +891,7 @@ class Monitor:
                 self.show_remote_snapshot(None, "Привяжите контроллер через «Удалённый доступ»")
         else:
             self.remote_snapshot = data
+            self.switch_heating_panel(data.get("full_api") is True)
             self.show_remote_snapshot(data)
 
     def show_remote_snapshot(self, snapshot, status=None):
@@ -858,18 +911,19 @@ class Monitor:
         if self.awaiting_snapshot_after_ms is not None and observed_ms is not None:
             if observed_ms > self.awaiting_snapshot_after_ms:
                 self.awaiting_snapshot_after_ms = None
-        self.heating.update_heating(data.get("heating") if online and self.awaiting_snapshot_after_ms is None else None)
+        if not online or self.awaiting_snapshot_after_ms is None:
+            self.heating.update_heating(data.get("heating") if online else None)
         if data and observed_ms is not None:
             self.chart.update_history(data["satellites"], observed_ms)
 
-    def fetch_history(self, resource, cursor):
+    def fetch_history(self, resource, cursor, scope, request):
         fetch_page, _ = HISTORY_SOURCES[resource]
         try:
-            page, boot_ms = fetch_page(self.controller, cursor)
+            page, boot_ms = fetch_page(scope[0], cursor, request=request)
         except CONNECTION_ERRORS as error:
-            self.history_responses.put((resource, cursor, None, None, error))
+            self.history_responses.put((scope, resource, cursor, None, None, error))
         else:
-            self.history_responses.put((resource, cursor, page, boot_ms, None))
+            self.history_responses.put((scope, resource, cursor, page, boot_ms, None))
 
     def show_history_status(self, resource, status):
         self.history_status[resource] = status
@@ -879,14 +933,17 @@ class Monitor:
         history = self.chart.history
         if history is None:
             return
-        controller = str(self.controller)
+        scope = (self.remote_id, self.remote.token) if self.remote else (str(self.controller), None)
+        controller = scope[0]
         now = time.monotonic()
         try:
-            resource, cursor, page, boot_ms, error = self.history_responses.get_nowait()
+            response_scope, resource, cursor, page, boot_ms, error = self.history_responses.get_nowait()
         except Empty:
             pass
         else:
             self.history_in_flight = False
+            if response_scope != scope:
+                return
             _, label = HISTORY_SOURCES[resource]
             if error is None:
                 try:
@@ -908,7 +965,9 @@ class Monitor:
                 self.show_history_status(resource, status)
 
         resource = min(self.next_history_poll, key=self.next_history_poll.get)
-        if not self.history_in_flight and now >= self.next_history_poll[resource]:
+        if (not self.history_in_flight and now >= self.next_history_poll[resource]
+                and (not self.remote or (self.full_api and self.remote_snapshot and self.remote_snapshot["online"]
+                                         and scope[1] and not self.heating.saving))):
             try:
                 cursor = history.controller_cursor(controller, resource)
             except sqlite3.Error:
@@ -916,7 +975,7 @@ class Monitor:
                 self.show_history_status(resource, "Не удалось прочитать позицию загрузки")
                 return
             self.history_in_flight = True
-            Thread(target=self.fetch_history, args=(resource, cursor), daemon=True).start()
+            Thread(target=self.fetch_history, args=(resource, cursor, scope, self.remote_request()), daemon=True).start()
 
     def fetch_remote_history(self, controller, cursor, token):
         try:
@@ -930,9 +989,9 @@ class Monitor:
                 page.append((stamp, satellite_rows(row["telemetry"])))
                 last_stamp = stamp
         except CONNECTION_ERRORS as error:
-            self.history_responses.put((controller, cursor, token, None, error))
+            self.snapshot_history_responses.put((controller, cursor, token, None, error))
         else:
-            self.history_responses.put((controller, cursor, token, page, None))
+            self.snapshot_history_responses.put((controller, cursor, token, page, None))
 
     def sync_remote_history(self):
         history = self.chart.history
@@ -940,11 +999,11 @@ class Monitor:
             return
         now = time.monotonic()
         try:
-            controller, cursor, token, page, error = self.history_responses.get_nowait()
+            controller, cursor, token, page, error = self.snapshot_history_responses.get_nowait()
         except Empty:
             pass
         else:
-            self.history_in_flight = False
+            self.snapshot_history_in_flight = False
             if (controller, cursor, token) == (self.remote_id, self.remote_history_cursor, self.remote.token):
                 if error is None:
                     changed = False
@@ -960,13 +1019,13 @@ class Monitor:
                         self.remote_history_cursor = page[-1][0]
                     more = len(page) == REMOTE_HISTORY_PAGE
                     self.next_remote_history_poll = now if more else now + 30
-                    self.chart.sync_status.set("Загрузка серверной истории…" if more else "")
+                    self.show_history_status("snapshots", "Загрузка серверной истории…" if more else "")
                 else:
                     self.next_remote_history_poll = now + 15
-                    self.chart.sync_status.set("Не удалось загрузить серверную историю")
-        if (self.remote_id and self.remote.token and not self.history_in_flight
+                    self.show_history_status("snapshots", "Не удалось загрузить серверную историю")
+        if (self.remote_id and self.remote.token and not self.snapshot_history_in_flight
                 and now >= self.next_remote_history_poll):
-            self.history_in_flight = True
+            self.snapshot_history_in_flight = True
             args = (self.remote_id, self.remote_history_cursor, self.remote.token)
             Thread(target=self.fetch_remote_history, args=args, daemon=True).start()
 
@@ -993,7 +1052,12 @@ class Monitor:
                 Thread(target=self.remote_network, args=args, daemon=True).start()
             else:
                 self.remote_choice.configure(state="readonly")
-                self.heating.finish_remote(args[1], ControllerError(403, "selection_changed"))
+                error = ControllerError(403, "selection_changed")
+                if args[3]:
+                    self.full_heating.finish_save(args[1], None, error)
+                else:
+                    self.pilot_heating.finish_remote(args[1], error)
+        self.sync_history()
         self.sync_remote_history()
 
     def tick_local(self):

@@ -1,4 +1,5 @@
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -24,7 +25,7 @@ namespace {
 constexpr char tag[] = "remote_access";
 constexpr int64_t telemetry_interval_us = 5'000'000;
 constexpr int64_t max_command_age_ms = 8'000;
-constexpr int max_message = 384;
+constexpr int max_message = 1024;
 struct Message {
     unsigned session;
     char data[max_message];
@@ -74,65 +75,84 @@ void send_telemetry()
         cJSON_Delete(snapshot);
         return;
     }
-    if (cJSON_AddStringToObject(envelope.get(), "type", "telemetry")) {
+    if (cJSON_AddStringToObject(envelope.get(), "type", "telemetry") &&
+        cJSON_AddBoolToObject(envelope.get(), "full_api", true)) {
         send(envelope.get());
     }
 }
 
-const char *apply_command(const cJSON *input, const char *type)
+ControllerReply apply_command(const cJSON *input, const char *type)
 {
     const auto *expires = cJSON_GetObjectItemCaseSensitive(input, "expires_utc_ms");
     if (!current_utc_s()) {
-        return "clock_unavailable";
+        return {nullptr, "clock_unavailable"};
     }
     timeval wall{};
     gettimeofday(&wall, nullptr);
     const int64_t now_ms = int64_t{wall.tv_sec} * 1000 + wall.tv_usec / 1000;
     if (!cJSON_IsNumber(expires) || expires->valuedouble <= now_ms ||
         expires->valuedouble > now_ms + max_command_age_ms) {
-        return "expired";
+        return {nullptr, "expired"};
     }
     const auto deadline = static_cast<int64_t>(expires->valuedouble);
+    if (!std::strcmp(type, "controller_request")) {
+        const auto *operation = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(input, "operation"));
+        const auto *cursor = cJSON_GetObjectItemCaseSensitive(input, "cursor");
+        if (!operation || !cJSON_IsNumber(cursor) || cursor->valuedouble < 0 ||
+            cursor->valuedouble > 9007199254740991.0 || std::floor(cursor->valuedouble) != cursor->valuedouble) {
+            return {nullptr, "invalid_request"};
+        }
+        return controller_request(operation, cJSON_GetObjectItemCaseSensitive(input, "payload"),
+                                  static_cast<uint64_t>(cursor->valuedouble), deadline);
+    }
     if (!std::strcmp(type, "set_control_enabled")) {
         const auto *enabled = cJSON_GetObjectItemCaseSensitive(input, "enabled");
-        return cJSON_IsBool(enabled) ? set_remote_control_enabled(cJSON_IsTrue(enabled), deadline)
-                                     : "invalid_settings";
+        const char *result = cJSON_IsBool(enabled) ? set_remote_control_enabled(cJSON_IsTrue(enabled), deadline)
+                                                 : "invalid_settings";
+        return {nullptr, std::strcmp(result, "applied") ? result : nullptr};
     }
     const auto *setpoint = cJSON_GetObjectItemCaseSensitive(input, "setpoint_centi_c");
     if (!cJSON_IsNull(setpoint) &&
         (!cJSON_IsNumber(setpoint) || setpoint->valuedouble != setpoint->valueint ||
          !valid_heat_setpoint(setpoint->valueint) || setpoint->valueint < 1500 ||
          setpoint->valueint > 3500)) {
-        return "invalid_setpoint";
+        return {nullptr, "invalid_setpoint"};
     }
     switch (update_temperature_override(cJSON_IsNull(setpoint) ? 0 : setpoint->valueint, deadline)) {
-        case OverrideResult::saved: return "applied";
-        case OverrideResult::schedule_unavailable: return "schedule_unavailable";
-        case OverrideResult::storage_failed: return "storage_failed";
-        case OverrideResult::maintenance: return "maintenance";
-        case OverrideResult::expired: return "expired";
+        case OverrideResult::saved: return {};
+        case OverrideResult::schedule_unavailable: return {nullptr, "schedule_unavailable"};
+        case OverrideResult::storage_failed: return {nullptr, "storage_failed"};
+        case OverrideResult::maintenance: return {nullptr, "maintenance"};
+        case OverrideResult::expired: return {nullptr, "expired"};
     }
-    return "storage_failed";
+    return {nullptr, "storage_failed"};
 }
 
 void receive(const Message &message)
 {
+    if (std::strstr(message.data, "\\u0000")) {
+        return;
+    }
     const Json input(cJSON_ParseWithOpts(message.data, nullptr, true), &cJSON_Delete);
     const auto *type = cJSON_GetObjectItemCaseSensitive(input.get(), "type");
     const auto *id = cJSON_GetObjectItemCaseSensitive(input.get(), "id");
     if (!cJSON_IsString(type) ||
         (std::strcmp(type->valuestring, "set_temporary_setpoint") &&
-         std::strcmp(type->valuestring, "set_control_enabled")) ||
+         std::strcmp(type->valuestring, "set_control_enabled") &&
+         std::strcmp(type->valuestring, "controller_request")) ||
         !cJSON_IsString(id) || std::strlen(id->valuestring) != 32 ||
         id->valuestring[std::strspn(id->valuestring, "0123456789abcdef")] ||
         message.session != session.load() || !esp_websocket_client_is_connected(socket)) {
         return;
     }
-    const char *result = apply_command(input.get(), type->valuestring);
+    const auto reply = apply_command(input.get(), type->valuestring);
+    Json payload(reply.data, &cJSON_Delete);
     const Json response(cJSON_CreateObject(), &cJSON_Delete);
     if (response && cJSON_AddStringToObject(response.get(), "type", "result") &&
         cJSON_AddStringToObject(response.get(), "id", id->valuestring) &&
-        cJSON_AddStringToObject(response.get(), "result", result)) {
+        cJSON_AddStringToObject(response.get(), "result", reply.error ? reply.error : "applied") &&
+        (!payload || cJSON_AddItemToObject(response.get(), "data", payload.get()))) {
+        payload.release();
         send(response.get());
     }
 }
@@ -151,6 +171,7 @@ void run(void *)
     config.uri = uri;
     config.headers = headers;
     config.crt_bundle_attach = esp_crt_bundle_attach;
+    config.enable_close_reconnect = true;
     config.reconnect_timeout_ms = 8000;
     config.network_timeout_ms = 3000;
     config.task_stack = 5120;

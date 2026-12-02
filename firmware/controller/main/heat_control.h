@@ -5,7 +5,7 @@
 #include "satellites.h"
 
 enum class HeatMode { relay_auto, simulation };
-enum class HeatSettingsResult { saved, invalid_settings, disable_to_change_mode, maintenance, storage_failed };
+enum class HeatSettingsResult { saved, invalid_settings, disable_to_change_mode, maintenance, storage_failed, expired };
 
 enum class HeatReason {
     unconfigured,
@@ -207,7 +207,7 @@ constexpr HeatDecision evaluate_heat(HeatState &state, const SatelliteReading &r
 const char *heat_reason_name(HeatReason reason);
 const char *heat_mode_name(HeatMode mode);
 HeatSnapshot heat_snapshot();
-HeatSettingsResult update_heat_settings(const HeatSettingsUpdate &update);
+HeatSettingsResult update_heat_settings(const HeatSettingsUpdate &update, int64_t expires_utc_ms = 0);
 const char *set_remote_control_enabled(bool enabled, int64_t expires_utc_ms);
 void init_heat_output();
 void start_heat_control(bool maintenance = false);

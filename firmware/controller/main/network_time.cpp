@@ -1,5 +1,6 @@
 #include <atomic>
 #include <ctime>
+#include <sys/time.h>
 
 #include "esp_log.h"
 #include "esp_netif_sntp.h"
@@ -31,6 +32,17 @@ uint32_t current_utc_s()
 uint32_t last_clock_sync_utc_s()
 {
     return last_sync.load();
+}
+
+bool remote_request_expired(int64_t expires_utc_ms)
+{
+    if (!expires_utc_ms) {
+        return false;
+    }
+    timeval wall{};
+    gettimeofday(&wall, nullptr);
+    const int64_t now_ms = int64_t{wall.tv_sec} * 1000 + wall.tv_usec / 1000;
+    return !current_utc_s() || now_ms >= expires_utc_ms;
 }
 
 void start_network_time()

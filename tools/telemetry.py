@@ -58,19 +58,24 @@ def fetch_heat_transitions(controller):
     return request_json(str(controller), "heating/transitions")
 
 
-def fetch_sample_history(controller, cursor):
-    return fetch_history_page(controller, cursor, "history", lambda row: row["temperature_centi_c"] is not None)
+def fetch_sample_history(controller, cursor, *, request=None):
+    return fetch_history_page(controller, cursor, "history", lambda row: row["temperature_centi_c"] is not None,
+                              request=request)
 
 
-def fetch_event_history(controller, cursor):
-    return fetch_history_page(controller, cursor, "events", lambda row: row["code"] in RELAY_EVENT_CODES)
+def fetch_event_history(controller, cursor, *, request=None):
+    return fetch_history_page(controller, cursor, "events", lambda row: row["code"] in RELAY_EVENT_CODES,
+                              request=request)
 
 
-def fetch_history_page(controller, cursor, resource, needs_time):
+def fetch_history_page(controller, cursor, resource, needs_time, *, request=None):
+    if request is None:
+        def request(endpoint):
+            return request_json(str(controller), endpoint)
     position = cursor[1] if cursor is not None else 0
-    page = request_json(str(controller), f"{resource}?from={position}")
+    page = request(f"{resource}?from={position}")
     if cursor is not None and page["boot_id"] != cursor[0] and position > page["oldest"]:
-        page = request_json(str(controller), f"{resource}?from=0")
+        page = request(f"{resource}?from=0")
 
     boot_ms = None
     if any(row["utc_s"] is None and needs_time(row) for row in page["records"]):
@@ -78,10 +83,10 @@ def fetch_history_page(controller, cursor, resource, needs_time):
         if reference is not None:
             boot_ms = (reference["utc_s"] - reference["uptime_s"]) * 1000
         else:
-            uptime_ms = fetch_heat_transitions(controller)["uptime_ms"]
+            uptime_ms = request("heating/transitions")["uptime_ms"]
             boot_ms = time.time_ns() // 1_000_000 - uptime_ms
             # Ответ с монотонным временем мог прийти уже после перезапуска ESP32.
-            current = request_json(str(controller), f"{resource}?from={page['next']}")
+            current = request(f"{resource}?from={page['next']}")
             if current["boot_id"] != page["boot_id"]:
                 raise ValueError("controller restarted during history import")
     return page, boot_ms
