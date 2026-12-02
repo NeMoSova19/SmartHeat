@@ -7,7 +7,7 @@ from decimal import Decimal
 import math
 from pathlib import Path
 import sqlite3
-from statistics import median
+from statistics import linear_regression, median
 import time
 import tkinter as tk
 from tkinter import ttk
@@ -43,10 +43,11 @@ RELAY_STYLES = {
 }
 RELAY_MARKER_Y = 0.05
 SMOOTHING = {
-    "mean_1": ("Среднее 1", 2, "--", "┄"),
-    "mean_2": ("Среднее 2", 5, "-.", "┅"),
-    "mean_3": ("Среднее 3", 15, "-", "━"),
+    "mean": ("Среднее", 2, "--", "┄"),
     "median": ("Медиана", 5, ":", "⋯"),
+    "gaussian": ("Гауссов фильтр", 5, "-.", "┅"),
+    "linear": ("Линейная регрессия", 10, (0, (7, 3)), "╌"),
+    "hampel": ("Фильтр Хэмпела", 5, (0, (3, 1, 1, 1, 1, 1)), "┈"),
 }
 
 
@@ -251,7 +252,7 @@ def history_time_ms(row, boot_ms):
     return row["utc_s"] * 1000 if row["utc_s"] is not None else boot_ms + row["uptime_s"] * 1000
 
 
-def smooth_points(points, window_ms, use_median=False, start_ms=None):
+def smooth_points(points, window_ms, method="mean", start_ms=None):
     window = deque()
     total = 0
     previous = None
@@ -264,9 +265,44 @@ def smooth_points(points, window_ms, use_median=False, start_ms=None):
         window.append((stamp, value))
         total += value
         if start_ms is None or stamp >= start_ms:
-            smoothed = median(sample for _, sample in window) if use_median else total / len(window)
+            if len(window) == 1:
+                smoothed = value
+            else:
+                match method:
+                    case "mean":
+                        smoothed = total / len(window)
+                    case "median":
+                        smoothed = median(sample for _, sample in window)
+                    case "gaussian":
+                        smoothed = gaussian_value(window, stamp, window_ms)
+                    case "linear":
+                        offsets = [(time_ms - stamp) / MINUTE_MS for time_ms, _ in window]
+                        _, smoothed = linear_regression(offsets, [sample for _, sample in window])
+                    case "hampel":
+                        smoothed = hampel_value(window, value)
+                    case _:
+                        raise ValueError(f"unknown smoothing method: {method}")
             yield stamp, smoothed
         previous = stamp
+
+
+def gaussian_value(window, stamp, window_ms):
+    weighted_sum, total_weight = 0.0, 0.0
+    for time_ms, value in window:
+        age = (stamp - time_ms) / window_ms * 3
+        weight = math.exp(-0.5 * age * age)
+        weighted_sum += weight * value
+        total_weight += weight
+    return weighted_sum / total_weight
+
+
+def hampel_value(window, value):
+    if len(window) < 5:
+        return value
+    samples = [sample for _, sample in window]
+    center = median(samples)
+    mad = median(abs(sample - center) for sample in samples)
+    return center if abs(value - center) > 3 * 1.4826 * mad else value
 
 
 class TemperatureChart(ttk.Frame):
@@ -373,7 +409,8 @@ class TemperatureChart(ttk.Frame):
         fields = {}
         ttk.Label(panel, text="Спутник").grid(row=0, column=0, sticky="w", pady=(0, 6))
         for column, (label, *_style) in enumerate(SMOOTHING.values(), start=1):
-            ttk.Label(panel, text=f"{label}, мин").grid(row=0, column=column, padx=8, pady=(0, 6))
+            ttk.Label(panel, text=f"{label}, мин", wraplength=118, justify="center").grid(
+                row=0, column=column, padx=8, pady=(0, 6))
         if not self.node_ids:
             ttk.Label(panel, text="Нет спутников", style="Muted.TLabel").grid(row=1, column=0, sticky="w")
         for row, node_id in enumerate(self.node_ids, start=1):
@@ -392,13 +429,13 @@ class TemperatureChart(ttk.Frame):
                 fields[key] = (enabled, entry)
         footer = len(self.node_ids) + 2
         feedback = ttk.Label(panel, style="Error.TLabel")
-        feedback.grid(row=footer, column=0, columnspan=5, sticky="w", pady=(8, 0))
+        feedback.grid(row=footer, column=0, columnspan=len(SMOOTHING) + 1, sticky="w", pady=(8, 0))
 
         def apply_settings(_event=None):
             self.apply_smoothing(window, fields, feedback)
 
         ttk.Button(panel, text="Применить", command=apply_settings, style="Accent.TButton").grid(
-            row=footer + 1, column=0, columnspan=5, sticky="e", pady=(8, 0))
+            row=footer + 1, column=0, columnspan=len(SMOOTHING) + 1, sticky="e", pady=(8, 0))
         window.bind("<Return>", apply_settings)
         window.bind("<Escape>", lambda _event: window.destroy())
 
@@ -563,15 +600,14 @@ class TemperatureChart(ttk.Frame):
             name = self.names.get(node_id, node_id)
             visible_points = [(stamp, value) for stamp, value in points if stamp >= start_ms]
             self.draw_series((node_id, "raw"), visible_points, name, color, "-", "•", legend, values)
-            for method, (_, _, linestyle, glyph) in SMOOTHING.items():
+            for method, (label, _, linestyle, glyph) in SMOOTHING.items():
                 key = (node_id, method)
                 if key in active_smoothing:
                     minutes, window_ms = active_smoothing[key]
-                    use_median = method == "median"
                     duration_text = format(minutes, "f").replace(".", ",")
-                    label = f"{'Медиана' if use_median else 'Среднее'} {duration_text} мин"
-                    smoothed = list(smooth_points(points, window_ms, use_median, start_ms))
-                    self.draw_series(key, smoothed, f"{name} · {label}", color, linestyle, glyph, legend, values)
+                    smoothed = list(smooth_points(points, window_ms, method, start_ms))
+                    self.draw_series(key, smoothed, f"{name} · {label} {duration_text} мин",
+                                     color, linestyle, glyph, legend, values)
 
         if values:
             low, high = min(values), max(values)

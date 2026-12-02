@@ -146,10 +146,33 @@ class TemperatureHistoryTest(unittest.TestCase):
         points = [(0, 2100), (30_000, 2500), (90_000, 2200), (150_000, 2300), (250_000, 1900)]
         self.assertEqual(list(smooth_points(points, 2 * MINUTE_MS)),
                          [(0, 2100), (30_000, 2300), (90_000, 6800 / 3), (150_000, 7000 / 3), (250_000, 1900)])
-        self.assertEqual(list(smooth_points(points, 5 * MINUTE_MS, use_median=True)),
+        self.assertEqual(list(smooth_points(points, 5 * MINUTE_MS, method="median")),
                          [(0, 2100), (30_000, 2300), (90_000, 2200), (150_000, 2250), (250_000, 1900)])
-        self.assertEqual(list(smooth_points(points, 150_000, use_median=True, start_ms=90_000)),
+        self.assertEqual(list(smooth_points(points, 150_000, method="median", start_ms=90_000)),
                          [(90_000, 2200), (150_000, 2250), (250_000, 1900)])
+
+    def test_gaussian_filter_gives_recent_measurements_more_weight(self):
+        points = [(0, 2000), (MINUTE_MS, 2600), (3 * MINUTE_MS, 2300)]
+        result = list(smooth_points(points, MINUTE_MS, method="gaussian"))
+        self.assertEqual(result[0], (0, 2000))
+        self.assertGreater(result[1][1], 2590)
+        self.assertLess(result[1][1], 2600)
+        self.assertEqual(result[2], (3 * MINUTE_MS, 2300))
+
+    def test_local_regression_preserves_linear_trend_at_uneven_intervals(self):
+        points = [(0, 2000), (30_000, 2030), (75_000, 2075), (180_000, 2300)]
+        result = list(smooth_points(points, 2 * MINUTE_MS, method="linear"))
+        for (stamp, actual), (expected_stamp, expected) in zip(result, points, strict=True):
+            self.assertEqual(stamp, expected_stamp)
+            self.assertAlmostEqual(actual, expected)
+
+    def test_hampel_filter_replaces_an_isolated_spike(self):
+        points = [(index * 30_000, value) for index, value in enumerate((2000, 2001, 1999, 2000, 2900, 2002))]
+        points.append((300_000, 2900))
+        result = list(smooth_points(points, 2 * MINUTE_MS, method="hampel"))
+        self.assertEqual(result[:4], points[:4])
+        self.assertEqual(result[4], (120_000, 2000))
+        self.assertEqual(result[5:], points[5:])
 
 
 if __name__ == "__main__":
