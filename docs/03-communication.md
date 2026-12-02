@@ -158,11 +158,30 @@ ESP32-S3 обслуживает `GET /api/v1/telemetry` по HTTP на порт�
 При `stale` последнее значение остаётся доступным с указанием возраста.
 При пустом списке зарегистрированных узлов возвращается пустой массив.
 
-Поле `heating` содержит `mode` (`simulation`), булев `requested`, причину
-`reason`, комнатный `node_id` и `setpoint_centi_c`. Причины: `unconfigured`,
-`waiting_for_sample`, `sensor_error`, `stale`, `setpoint_met`, `minimum_off`,
-`below_setpoint`. Без настройки симуляции `node_id` и `setpoint_centi_c`
-равны `null`, а запрос выключен. [Алгоритм симуляции](04-control-algorithm.md#heat-simulation).
+Поле `heating` и ответ `GET /api/v1/heating` возвращают один формат.
+
+| Поле | Значение |
+|------|----------|
+| `mode` | `simulation` для симуляции и `relay_auto` для автоматического стенда с реле |
+| `enabled`, `requested` | Разрешение автоматики и рассчитанный запрос |
+| `relay_commanded` | Команда автоматического режима на GPIO21. В симуляции возвращается `false`. Положение контактов проверяется мультиметром |
+| `node_id` | ID комнатного спутника из локальной конфигурации |
+| `setpoint_centi_c`, `hysteresis_centi_c` | Уставка и гистерезис в сотых долях °C |
+| `minimum_off_remaining_ms` | Остаток минимальной паузы в миллисекундах |
+| `reason` | Причина запроса: `unconfigured`, `disabled`, `waiting_for_sample`, `sensor_error`, `stale`, `setpoint_met`, `hysteresis`, `minimum_off` или `below_setpoint` |
+
+Без комнатного датчика `node_id` и `setpoint_centi_c` равны `null`, а запрос выключен.
+
+`PUT /api/v1/heating` принимает `Content-Type: application/json` и тело до
+256 байт. Передаются все три поля: `enabled` (boolean),
+`setpoint_centi_c` (целое от 1500 до 3500) и `hysteresis_centi_c` (целое от
+0 до 100). Успешный ответ содержит снимок с применёнными настройками.
+Изменения действуют до перезапуска ESP32. [Правила регулирования](04-control-algorithm.md#heat-simulation).
+
+Ошибки настройки возвращаются в поле `error`. Некорректный JSON или состав
+настроек дают 400, отсутствие комнатного датчика даёт 409, превышение
+длины тела даёт 413, неподдерживаемый тип содержимого даёт 415.
+[Команды для проверки](11-firmware-setup.md#heat-simulation-setup).
 
 ### API приложения и сервера
 

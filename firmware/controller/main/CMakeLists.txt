@@ -1,4 +1,7 @@
-set(controller_sources "main.cpp" "satellites.cpp" "wifi.cpp" "lan_api.cpp" "heat_control.cpp")
+if(SMARTHEAT_RELAY_BENCH AND SMARTHEAT_RELAY_AUTO)
+    message(FATAL_ERROR "SmartHeat: выберите один режим стенда с реле")
+endif()
+set(controller_sources "main.cpp" "satellites.cpp" "wifi.cpp" "lan_api.cpp" "heat_control.cpp" "heat_settings_json.cpp")
 if(SMARTHEAT_RELAY_BENCH)
     list(APPEND controller_sources "relay_bench.cpp")
 endif()
@@ -7,6 +10,9 @@ idf_component_register(SRCS ${controller_sources}
     PRIV_REQUIRES bt esp_driver_gpio esp_driver_usb_serial_jtag esp_event esp_http_server esp_netif esp_timer esp_wifi json lwip nvs_flash esp_hw_support spi_flash)
 if(SMARTHEAT_RELAY_BENCH)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE SMARTHEAT_RELAY_BENCH=1)
+endif()
+if(SMARTHEAT_RELAY_AUTO)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE SMARTHEAT_RELAY_AUTO=1)
 endif()
 
 set(local_config "{}")

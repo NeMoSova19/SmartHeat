@@ -1,0 +1,57 @@
+#include <cstdio>
+#include <cstring>
+#include <string_view>
+
+#include "heat_control.h"
+#include "heat_settings_json.h"
+
+int main()
+{
+    constexpr std::string_view valid = R"({"enabled":true,"setpoint_centi_c":2350,"hysteresis_centi_c":30})";
+    HeatSettings settings{};
+    if (parse_heat_settings(valid.data(), valid.size(), settings) || !settings.enabled ||
+        settings.setpoint_centi_c != 2350 || settings.hysteresis_centi_c != 30) {
+        std::fputs("Valid settings did not round-trip\n", stderr);
+        return 1;
+    }
+    constexpr std::string_view boundary =
+        R"({"hysteresis_centi_c":100,"setpoint_centi_c":1500,"enabled":false}   )";
+    if (parse_heat_settings(boundary.data(), boundary.size(), settings) || settings.enabled ||
+        settings.setpoint_centi_c != 1500 || settings.hysteresis_centi_c != 100) {
+        std::fputs("Boundary settings did not round-trip\n", stderr);
+        return 1;
+    }
+
+    struct InvalidCase {
+        std::string_view input;
+        const char *error;
+    };
+    constexpr InvalidCase cases[] = {
+        {"", "invalid_json"},
+        {"{", "invalid_json"},
+        {"{} extra", "invalid_json"},
+        {R"({"enabled\u0000":true,"setpoint_centi_c":2350,"hysteresis_centi_c":0})", "invalid_json"},
+        {std::string_view("{}\0{}", 5), "invalid_json"},
+        {"[]", "invalid_settings"},
+        {R"({"enabled":[[[[[true]]]]],"setpoint_centi_c":2350,"hysteresis_centi_c":0})", "invalid_settings"},
+        {R"({"enabled":true,"setpoint_centi_c":2350})", "invalid_settings"},
+        {R"({"enabled":true,"setpoint_centi_c":2350,"hysteresis_centi_c":0,"other":1})", "invalid_settings"},
+        {R"({"enabled":true,"enabled":false,"setpoint_centi_c":2350})", "invalid_settings"},
+        {R"({"enabled":1,"setpoint_centi_c":2350,"hysteresis_centi_c":0})", "invalid_settings"},
+        {R"({"Enabled":true,"setpoint_centi_c":2350,"hysteresis_centi_c":0})", "invalid_settings"},
+        {R"({"enabled":true,"setpoint_centi_c":2350.5,"hysteresis_centi_c":0})", "invalid_settings"},
+        {R"({"enabled":true,"setpoint_centi_c":1499,"hysteresis_centi_c":0})", "invalid_settings"},
+        {R"({"enabled":true,"setpoint_centi_c":3501,"hysteresis_centi_c":0})", "invalid_settings"},
+        {R"({"enabled":true,"setpoint_centi_c":2350,"hysteresis_centi_c":-1})", "invalid_settings"},
+        {R"({"enabled":true,"setpoint_centi_c":2350,"hysteresis_centi_c":101})", "invalid_settings"},
+    };
+    for (const auto &test : cases) {
+        const char *error = parse_heat_settings(test.input.data(), test.input.size(), settings);
+        if (!error || std::strcmp(error, test.error) || settings.enabled ||
+            settings.setpoint_centi_c != 1500 || settings.hysteresis_centi_c != 100) {
+            std::fprintf(stderr, "Unexpected result for input '%.*s'\n",
+                         static_cast<int>(test.input.size()), test.input.data());
+            return 1;
+        }
+    }
+}

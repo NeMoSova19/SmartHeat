@@ -67,7 +67,7 @@ SDK спутника установлен в `%LOCALAPPDATA%\SmartHeat\ch592-sdk
 [оконный монитор](../tools/telemetry_gui.py) с Tkinter. Аргументы ярлыка
 содержат IPv4-адрес ESP32-S3. Параметр `--name NODE_ID NAME` задаёт название
 спутника в окне и может повторяться для нескольких датчиков.
-Под таблицей и симуляцией отопления расположен общий график температуры
+Под таблицей и состоянием отопления расположен общий график температуры
 за 5, 10, 30 минут, 1, 6 или 24 часа. [Хранение истории на ПК](06-data-and-tuning.md#desktop-temperature-history).
 
 Для вывода в консоль на ПК в домашней сети запустите [Python-клиент](../tools/telemetry.py)
@@ -87,14 +87,47 @@ python .\tools\telemetry.py 192.168.0.78
 
 <a id="heat-simulation-setup"></a>
 
-### Настройка симуляции отопления
+### Настройка отопления на стенде
 
 В локальный `controller.local.json` добавьте объект `heat_simulation`.
 В `node_id` укажите комнатный спутник из `satellite_ids`, а в
 `setpoint_centi_c` целую уставку в сотых °C. Например, `2350` соответствует
-23,5 °C. После изменения пересоберите и запишите прошивку контроллера.
-В оконном мониторе под таблицей появится уставка, запрос и причина его состояния.
-[Правила расчёта](04-control-algorithm.md#heat-simulation).
+23,5 °C. Для применения базовой конфигурации пересоберите и запишите прошивку.
+Оконный монитор показывает уставку, запрос и его причину. В автоматическом
+режиме монитор также показывает команду на реле.
+
+Обычная сборка запускает симуляцию. Сборка `-RelayAuto` предназначена для
+сквозной проверки с мультиметром на `COM–NO` и отключённым котлом.
+Она хранится в отдельном каталоге `esp-relay-auto-build`.
+
+```powershell
+.\tools\firmware.ps1 controller build -RelayAuto
+.\tools\firmware.ps1 controller flash -RelayAuto -Port COM6
+```
+
+Подставьте адрес контроллера и считайте фактическое состояние перед настройкой.
+
+```powershell
+$heatingUrl = 'http://192.0.2.10/api/v1/heating'
+Invoke-RestMethod -Uri $heatingUrl
+$settings = @{ enabled = $true; setpoint_centi_c = 2350; hysteresis_centi_c = 30 }
+Invoke-RestMethod -Uri $heatingUrl -Method Put -ContentType 'application/json' -Body ($settings | ConvertTo-Json)
+```
+
+Для выключения отправьте тот же набор полей с `enabled = $false`.
+[Формат API](03-communication.md#bench-lan-api) и [правила расчёта](04-control-algorithm.md#heat-simulation).
+
+### Тесты контроллера на ПК
+
+Из терминала с C/C++ компилятором, CMake и Ninja запустите команды из корня
+репозитория. Укажите каталог исходников cJSON из установленного ESP-IDF.
+
+```powershell
+$jsonSource = Join-Path $env:IDF_PATH 'components/json/cJSON'
+cmake -S tests -B build-tests -G Ninja "-DCJSON_SOURCE_DIR=$jsonSource"
+cmake --build build-tests
+ctest --test-dir build-tests --output-on-failure
+```
 
 <a id="relay-bench-test"></a>
 

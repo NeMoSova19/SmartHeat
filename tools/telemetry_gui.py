@@ -19,10 +19,12 @@ from temperature_history import TemperatureChart, TemperatureHistory
 
 HEAT_REASONS = {
     "unconfigured": "Комнатный датчик не настроен",
+    "disabled": "Автоматика выключена",
     "waiting_for_sample": "Ожидание комнатного датчика",
     "sensor_error": "Ошибка комнатного датчика",
     "stale": "Показание комнатного датчика устарело",
     "setpoint_met": "Уставка достигнута",
+    "hysteresis": "Температура в пределах гистерезиса",
     "minimum_off": "Минимальная пауза",
     "below_setpoint": "Температура ниже уставки",
 }
@@ -34,7 +36,15 @@ def format_heating(heating):
     requested = "ВКЛ" if heating["requested"] else "ВЫКЛ"
     setpoint = format_value(heating["setpoint_centi_c"], 100, 2)
     reason = HEAT_REASONS.get(heating["reason"], heating["reason"])
-    return f"Уставка {setpoint} °C  ·  Запрос {requested}\n{reason}"
+    if heating["reason"] == "minimum_off" and "minimum_off_remaining_ms" in heating:
+        seconds = (heating["minimum_off_remaining_ms"] + 999) // 1000
+        reason = f"{reason} ({seconds} с)"
+    if heating.get("mode") == "relay_auto":
+        relay = "ВКЛ" if heating["relay_commanded"] else "ВЫКЛ"
+        mode = f"Команда реле {relay}"
+    else:
+        mode = "Симуляция"
+    return f"Уставка {setpoint} °C  ·  Запрос {requested}  ·  {mode}\n{reason}"
 
 
 def format_value(value, scale, decimals):
@@ -81,7 +91,7 @@ def show_monitor(controller, names):
     scrollbar.grid(row=1, column=1, sticky="ns")
 
     heating_status = tk.StringVar(value="Нет данных о запросе")
-    heating_panel = ttk.LabelFrame(panel, text="Симуляция отопления", padding=(10, 5))
+    heating_panel = ttk.LabelFrame(panel, text="Отопление", padding=(10, 5))
     heating_panel.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(10, 0))
     ttk.Label(heating_panel, textvariable=heating_status).grid(sticky="w")
 

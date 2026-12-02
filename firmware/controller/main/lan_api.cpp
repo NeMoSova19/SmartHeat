@@ -1,5 +1,6 @@
 #include <cstring>
 #include <iterator>
+#include <strings.h>
 
 #include "cJSON.h"
 #include "esp_http_server.h"
@@ -10,12 +11,15 @@
 #include "lwip/sockets.h"
 
 #include "heat_control.h"
+#include "heat_settings_json.h"
 #include "local_config.h"
 #include "satellites.h"
 
 namespace {
 constexpr char tag[] = "lan_api";
 constexpr char telemetry_path[] = "/api/v1/telemetry";
+constexpr char heating_path[] = "/api/v1/heating";
+constexpr std::size_t max_settings_body = 256;
 
 bool from_home_subnet(httpd_req_t *request)
 {
@@ -81,19 +85,37 @@ bool add_satellite(cJSON *array, std::size_t index)
                 : cJSON_AddNullToObject(entry, "humidity_centi_pct"));
 }
 
-bool add_heating(cJSON *response)
+bool fill_heating(cJSON *heating, const HeatSnapshot &snapshot)
 {
-    auto *heating = cJSON_AddObjectToObject(response, "heating");
-    const auto decision = heat_decision();
+    const auto &decision = snapshot.decision;
+    const auto &settings = snapshot.settings;
     const bool configured = heat_room_node_id[0] != '\0';
     return heating &&
-           cJSON_AddStringToObject(heating, "mode", "simulation") &&
+           cJSON_AddStringToObject(heating, "mode", heat_mode_name()) &&
            cJSON_AddBoolToObject(heating, "requested", decision.requested) &&
            cJSON_AddStringToObject(heating, "reason", heat_reason_name(decision.reason)) &&
+           cJSON_AddBoolToObject(heating, "enabled", settings.enabled) &&
+           cJSON_AddBoolToObject(heating, "relay_commanded", snapshot.relay_commanded) &&
+           cJSON_AddNumberToObject(heating, "hysteresis_centi_c", settings.hysteresis_centi_c) &&
+           cJSON_AddNumberToObject(heating, "minimum_off_remaining_ms", decision.minimum_off_remaining_ms) &&
            (configured ? cJSON_AddStringToObject(heating, "node_id", heat_room_node_id)
                        : cJSON_AddNullToObject(heating, "node_id")) &&
-           (configured ? cJSON_AddNumberToObject(heating, "setpoint_centi_c", heat_setpoint_centi_c)
+           (configured ? cJSON_AddNumberToObject(heating, "setpoint_centi_c", settings.setpoint_centi_c)
                        : cJSON_AddNullToObject(heating, "setpoint_centi_c"));
+}
+
+esp_err_t send_json(httpd_req_t *request, cJSON *response, bool complete)
+{
+    char *body = complete ? cJSON_PrintUnformatted(response) : nullptr;
+    cJSON_Delete(response);
+    if (!body) {
+        return httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR, nullptr);
+    }
+    httpd_resp_set_type(request, "application/json");
+    httpd_resp_set_hdr(request, "Cache-Control", "no-store");
+    const auto result = httpd_resp_sendstr(request, body);
+    cJSON_free(body);
+    return result;
 }
 
 esp_err_t get_telemetry(httpd_req_t *request)
@@ -107,16 +129,70 @@ esp_err_t get_telemetry(httpd_req_t *request)
     for (std::size_t i = 0; i + 1 < std::size(satellite_ids) && ready; ++i) {
         ready = add_satellite(array, i);
     }
-    char *body = ready && add_heating(response) ? cJSON_PrintUnformatted(response) : nullptr;
-    cJSON_Delete(response);
-    if (!body) {
-        return httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR, nullptr);
+    if (ready) {
+        ready = fill_heating(cJSON_AddObjectToObject(response, "heating"), heat_snapshot());
     }
-    httpd_resp_set_type(request, "application/json");
-    httpd_resp_set_hdr(request, "Cache-Control", "no-store");
-    const auto result = httpd_resp_sendstr(request, body);
-    cJSON_free(body);
-    return result;
+    return send_json(request, response, ready);
+}
+
+esp_err_t send_heating(httpd_req_t *request, const HeatSnapshot &snapshot)
+{
+    auto *response = cJSON_CreateObject();
+    return send_json(request, response, fill_heating(response, snapshot));
+}
+
+esp_err_t settings_error(httpd_req_t *request, const char *status, const char *code)
+{
+    httpd_resp_set_status(request, status);
+    auto *response = cJSON_CreateObject();
+    return send_json(request, response, response && cJSON_AddStringToObject(response, "error", code));
+}
+
+esp_err_t heating(httpd_req_t *request)
+{
+    if (!from_home_subnet(request)) {
+        return httpd_resp_send_err(request, HTTPD_403_FORBIDDEN, nullptr);
+    }
+    if (request->method == HTTP_GET) {
+        return send_heating(request, heat_snapshot());
+    }
+    if (heat_room_node_id[0] == '\0') {
+        return settings_error(request, "409 Conflict", "unconfigured");
+    }
+    if (request->content_len > max_settings_body) {
+        httpd_resp_set_hdr(request, "Connection", "close");
+        settings_error(request, "413 Content Too Large", "body_too_large");
+        return ESP_FAIL;
+    }
+
+    char content_type[64]{};
+    constexpr char json_type[] = "application/json";
+    constexpr auto json_type_length = sizeof(json_type) - 1;
+    if (httpd_req_get_hdr_value_str(request, "Content-Type", content_type, sizeof(content_type)) != ESP_OK ||
+        strncasecmp(content_type, json_type, json_type_length) != 0 ||
+        (content_type[json_type_length] != '\0' && content_type[json_type_length] != ';')) {
+        return settings_error(request, "415 Unsupported Media Type", "unsupported_media_type");
+    }
+
+    char body[max_settings_body];
+    std::size_t offset = 0;
+    while (offset < request->content_len) {
+        const int count = httpd_req_recv(request, body + offset, request->content_len - offset);
+        if (count == HTTPD_SOCK_ERR_TIMEOUT) {
+            settings_error(request, "408 Request Timeout", "body_timeout");
+            return ESP_FAIL;
+        }
+        if (count <= 0) {
+            return ESP_FAIL;
+        }
+        offset += static_cast<std::size_t>(count);
+    }
+
+    HeatSettings settings{};
+    if (const char *error = parse_heat_settings(body, offset, settings)) {
+        return settings_error(request, "400 Bad Request", error);
+    }
+    return send_heating(request, update_heat_settings(settings));
 }
 }
 
@@ -130,18 +206,23 @@ void start_lan_api(esp_netif_t *netif)
     config.lru_purge_enable = true;
     auto result = httpd_start(&server, &config);
     if (result == ESP_OK) {
-        httpd_uri_t telemetry{};
-        telemetry.uri = telemetry_path;
-        telemetry.method = HTTP_GET;
-        telemetry.handler = get_telemetry;
-        telemetry.user_ctx = netif;
-        result = httpd_register_uri_handler(server, &telemetry);
+        const httpd_uri_t routes[] = {
+            {.uri = telemetry_path, .method = HTTP_GET, .handler = get_telemetry, .user_ctx = netif},
+            {.uri = heating_path, .method = HTTP_GET, .handler = heating, .user_ctx = netif},
+            {.uri = heating_path, .method = HTTP_PUT, .handler = heating, .user_ctx = netif},
+        };
+        for (const auto &route : routes) {
+            result = httpd_register_uri_handler(server, &route);
+            if (result != ESP_OK) {
+                break;
+            }
+        }
         if (result == ESP_OK) {
-            ESP_LOGI(tag, "HTTP telemetry ready on port %u%s", config.server_port, telemetry_path);
+            ESP_LOGI(tag, "HTTP API ready on port %u", config.server_port);
             return;
         }
         httpd_stop(server);
         server = nullptr;
     }
-    ESP_LOGE(tag, "HTTP telemetry startup failed: %s", esp_err_to_name(result));
+    ESP_LOGE(tag, "HTTP API startup failed: %s", esp_err_to_name(result));
 }
