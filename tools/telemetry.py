@@ -15,6 +15,7 @@ STATUSES = {
     "stale": "устарело",
     "sensor_error": "ошибка датчика",
 }
+RELAY_EVENT_CODES = ("RELAY_ON", "RELAY_OFF")
 
 
 class ControllerError(ValueError):
@@ -58,13 +59,21 @@ def fetch_heat_transitions(controller):
 
 
 def fetch_sample_history(controller, cursor):
+    return fetch_history_page(controller, cursor, "history", lambda row: row["temperature_centi_c"] is not None)
+
+
+def fetch_event_history(controller, cursor):
+    return fetch_history_page(controller, cursor, "events", lambda row: row["code"] in RELAY_EVENT_CODES)
+
+
+def fetch_history_page(controller, cursor, resource, needs_time):
     position = cursor[1] if cursor is not None else 0
-    page = request_json(str(controller), f"history?from={position}")
+    page = request_json(str(controller), f"{resource}?from={position}")
     if cursor is not None and page["boot_id"] != cursor[0] and position > page["oldest"]:
-        page = request_json(str(controller), "history?from=0")
+        page = request_json(str(controller), f"{resource}?from=0")
 
     boot_ms = None
-    if any(row["utc_s"] is None and row["temperature_centi_c"] is not None for row in page["records"]):
+    if any(row["utc_s"] is None and needs_time(row) for row in page["records"]):
         reference = next((row for row in page["records"] if row["utc_s"] is not None), None)
         if reference is not None:
             boot_ms = (reference["utc_s"] - reference["uptime_s"]) * 1000
@@ -72,7 +81,7 @@ def fetch_sample_history(controller, cursor):
             uptime_ms = fetch_heat_transitions(controller)["uptime_ms"]
             boot_ms = time.time_ns() // 1_000_000 - uptime_ms
             # Ответ с монотонным временем мог прийти уже после перезапуска ESP32.
-            current = request_json(str(controller), f"history?from={page['next']}")
+            current = request_json(str(controller), f"{resource}?from={page['next']}")
             if current["boot_id"] != page["boot_id"]:
                 raise ValueError("controller restarted during history import")
     return page, boot_ms

@@ -16,7 +16,10 @@ from tkinter import messagebox, ttk
 
 from monitor_theme import ERROR, MUTED, SURFACE, WARNING, configure_theme
 from regulation_gui import RegulationWindow
-from telemetry import ControllerError, STATUSES, fetch_heat_transitions, fetch_sample_history, fetch_telemetry, save_heating
+from telemetry import (
+    ControllerError, STATUSES, fetch_event_history, fetch_heat_transitions, fetch_sample_history, fetch_telemetry,
+    save_heating,
+)
 
 
 HEAT_REASONS = {
@@ -46,6 +49,10 @@ REMAINING_FIELDS = {
     "minimum_on": "minimum_on_remaining_ms",
 }
 CONNECTION_ERRORS = (OSError, HTTPException, ValueError, KeyError, TypeError, AttributeError)
+HISTORY_SOURCES = {
+    "history": (fetch_sample_history, "замеров"),
+    "events": (fetch_event_history, "переключений"),
+}
 
 
 def format_value(value, scale, decimals):
@@ -367,7 +374,8 @@ class Monitor:
         self.next_poll = 0
         self.history_responses = SimpleQueue()
         self.history_in_flight = False
-        self.next_history_poll = 0
+        self.next_history_poll = dict.fromkeys(HISTORY_SOURCES, 0)
+        self.history_status = dict.fromkeys(HISTORY_SOURCES, "")
         self.history_dirty = False
         self.names_rows = dict(names)
         self.transition_window = None
@@ -416,7 +424,7 @@ class Monitor:
 
         self.heating = HeatingPanel(panel, names, self.queue_save, self.open_transitions, self.open_regulation)
         self.heating.grid(row=2, column=0, sticky="ew", pady=(0, 10))
-        self.chart = chart_type(panel, history, names)
+        self.chart = chart_type(panel, history, names, controller, HEAT_REASONS)
         self.chart.grid(row=3, column=0, sticky="nsew")
         self.update_rows(None, waiting=True)
         self.tick()
@@ -486,13 +494,18 @@ class Monitor:
         except CONNECTION_ERRORS as error:
             self.responses.put((settings, None, error, time.time_ns() // 1_000_000))
 
-    def fetch_history(self, cursor):
+    def fetch_history(self, resource, cursor):
+        fetch_page, _ = HISTORY_SOURCES[resource]
         try:
-            page, boot_ms = fetch_sample_history(self.controller, cursor)
+            page, boot_ms = fetch_page(self.controller, cursor)
         except CONNECTION_ERRORS as error:
-            self.history_responses.put((cursor, None, None, error))
+            self.history_responses.put((resource, cursor, None, None, error))
         else:
-            self.history_responses.put((cursor, page, boot_ms, None))
+            self.history_responses.put((resource, cursor, page, boot_ms, None))
+
+    def show_history_status(self, resource, status):
+        self.history_status[resource] = status
+        self.chart.sync_status.set(" · ".join(filter(None, self.history_status.values())))
 
     def sync_history(self):
         history = self.chart.history
@@ -501,39 +514,41 @@ class Monitor:
         controller = str(self.controller)
         now = time.monotonic()
         try:
-            cursor, page, boot_ms, error = self.history_responses.get_nowait()
+            resource, cursor, page, boot_ms, error = self.history_responses.get_nowait()
         except Empty:
             pass
         else:
             self.history_in_flight = False
+            _, label = HISTORY_SOURCES[resource]
             if error is None:
                 try:
-                    self.history_dirty |= history.import_page(controller, cursor, page, boot_ms)
+                    self.history_dirty |= history.import_page(controller, cursor, page, boot_ms, resource)
                 except (ValueError, KeyError, TypeError, AttributeError, sqlite3.Error) as import_error:
                     error = import_error
             if error is None:
                 remaining = page["head"] - page["next"]
-                self.next_history_poll = now if remaining else now + 5
-                self.chart.sync_status.set(f"Загрузка истории · Осталось {remaining}" if remaining else "")
+                self.next_history_poll[resource] = now if remaining else now + 5
+                self.show_history_status(resource, f"Осталось {label}: {remaining}" if remaining else "")
                 chart_age_ms = time.time_ns() // 1_000_000 - self.chart.last_draw_ms
                 if self.history_dirty and (not remaining or chart_age_ms >= 1000):
                     self.chart.history_imported()
                     self.history_dirty = False
             else:
-                self.next_history_poll = now + 10
+                self.next_history_poll[resource] = now + 10
                 unsupported = isinstance(error, ControllerError) and error.status == 404
-                self.chart.sync_status.set("История ESP32 недоступна в этой прошивке" if unsupported
-                                           else "Не удалось загрузить историю ESP32")
+                status = f"История {label} недоступна" if unsupported else f"Ошибка загрузки {label}"
+                self.show_history_status(resource, status)
 
-        if not self.history_in_flight and now >= self.next_history_poll:
+        resource = min(self.next_history_poll, key=self.next_history_poll.get)
+        if not self.history_in_flight and now >= self.next_history_poll[resource]:
             try:
-                cursor = history.controller_cursor(controller)
+                cursor = history.controller_cursor(controller, resource)
             except sqlite3.Error:
-                self.next_history_poll = now + 5
-                self.chart.sync_status.set("Не удалось прочитать позицию загрузки")
+                self.next_history_poll[resource] = now + 5
+                self.show_history_status(resource, "Не удалось прочитать позицию загрузки")
                 return
             self.history_in_flight = True
-            Thread(target=self.fetch_history, args=(cursor,), daemon=True).start()
+            Thread(target=self.fetch_history, args=(resource, cursor), daemon=True).start()
 
     def tick(self):
         try:
