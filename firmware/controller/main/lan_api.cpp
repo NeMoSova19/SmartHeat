@@ -118,7 +118,8 @@ bool fill_heating(cJSON *heating, const HeatSnapshot &snapshot)
     const auto &settings = snapshot.settings;
     const bool configured = satellite_count > 0;
     return heating &&
-           cJSON_AddStringToObject(heating, "mode", heat_mode_name()) &&
+           cJSON_AddStringToObject(heating, "mode", heat_mode_name(snapshot.mode)) &&
+           cJSON_AddBoolToObject(heating, "mode_selectable", true) &&
            cJSON_AddBoolToObject(heating, "requested", decision.requested) &&
            cJSON_AddStringToObject(heating, "reason", heat_reason_name(decision.reason)) &&
            cJSON_AddBoolToObject(heating, "enabled", settings.enabled) &&
@@ -170,11 +171,12 @@ esp_err_t get_heat_transitions(httpd_req_t *request)
     if (!log) {
         return httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR, nullptr);
     }
-    const auto uptime_ms = read_heat_transitions(*log);
+    HeatMode mode{};
+    const auto uptime_ms = read_heat_transitions(*log, mode);
     auto *response = cJSON_CreateObject();
     auto *entries = response ? cJSON_AddArrayToObject(response, "transitions") : nullptr;
     bool ready = entries && cJSON_AddNumberToObject(response, "uptime_ms", uptime_ms) &&
-                 cJSON_AddStringToObject(response, "mode", heat_mode_name());
+                 cJSON_AddStringToObject(response, "mode", heat_mode_name(mode));
     for (std::size_t index = 0; ready && index < log->size(); ++index) {
         const auto &transition = (*log)[index];
         const auto status = transition.temperature_status;
@@ -292,11 +294,17 @@ esp_err_t heating(httpd_req_t *request)
     if (const char *error = parse_heat_settings(body, request->content_len, update)) {
         return settings_error(request, "400 Bad Request", error);
     }
-    HeatSnapshot snapshot{};
-    if (!update_heat_settings(update, snapshot)) {
-        return settings_error(request, "500 Internal Server Error", "settings_storage_failed");
+    switch (update_heat_settings(update)) {
+        case HeatSettingsResult::saved:
+            return send_heating(request, heat_snapshot());
+        case HeatSettingsResult::disable_to_change_mode:
+            return settings_error(request, "409 Conflict", "disable_to_change_mode");
+        case HeatSettingsResult::maintenance:
+            return settings_error(request, "409 Conflict", "maintenance");
+        case HeatSettingsResult::storage_failed:
+            return settings_error(request, "500 Internal Server Error", "settings_storage_failed");
     }
-    return send_heating(request, heat_snapshot());
+    return httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR, nullptr);
 }
 
 using Json = std::unique_ptr<cJSON, decltype(&cJSON_Delete)>;

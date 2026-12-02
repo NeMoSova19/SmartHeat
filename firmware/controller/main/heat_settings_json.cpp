@@ -41,7 +41,8 @@ const char *parse_heat_settings(const char *body, std::size_t size, HeatSettings
     if (end != body + size) {
         return "invalid_json";
     }
-    const int count = cJSON_GetArraySize(root.get());
+    const auto *mode = cJSON_GetObjectItemCaseSensitive(root.get(), "mode");
+    const int count = cJSON_GetArraySize(root.get()) - (mode != nullptr);
     if (!cJSON_IsObject(root.get()) || (count != 3 && count != 6)) {
         return "invalid_settings";
     }
@@ -53,7 +54,20 @@ const char *parse_heat_settings(const char *body, std::size_t size, HeatSettings
         !bounded_integer(hysteresis, 0, heat_hysteresis_max_centi_c)) {
         return "invalid_settings";
     }
-    HeatSettingsUpdate parsed{{cJSON_IsTrue(enabled) != 0, setpoint->valueint, hysteresis->valueint}, count == 6};
+    HeatSettingsUpdate parsed{{cJSON_IsTrue(enabled) != 0, setpoint->valueint, hysteresis->valueint}, count == 6, {}};
+    if (mode) {
+        if (!cJSON_IsString(mode)) {
+            return "invalid_settings";
+        }
+        const std::string_view value(mode->valuestring);
+        if (value == "relay_auto") {
+            parsed.mode = HeatMode::relay_auto;
+        } else if (value == "simulation") {
+            parsed.mode = HeatMode::simulation;
+        } else {
+            return "invalid_settings";
+        }
+    }
     if (parsed.includes_timings) {
         const auto *startup = cJSON_GetObjectItemCaseSensitive(root.get(), "startup_delay_s");
         const auto *off = cJSON_GetObjectItemCaseSensitive(root.get(), "minimum_off_s");

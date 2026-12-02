@@ -10,15 +10,10 @@
 #include "satellites.h"
 
 void start_wifi();
-#if SMARTHEAT_RELAY_BENCH
-void start_relay_bench();
-#endif
 
 extern "C" void app_main()
 {
-#if SMARTHEAT_RELAY_BENCH
-    start_relay_bench();
-#endif
+    init_heat_output();
     constexpr char tag[] = "smartheat";
     esp_chip_info_t chip{};
     esp_chip_info(&chip);

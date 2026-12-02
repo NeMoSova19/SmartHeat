@@ -6,17 +6,10 @@ param(
     [ValidateSet('build', 'configure', 'menuconfig', 'flash', 'monitor', 'openocd', 'gdb')]
     [string]$Action = 'build',
 
-    [string]$Port,
-
-    [switch]$RelayBench,
-    [switch]$RelayAuto
+    [string]$Port
 )
 
 $ErrorActionPreference = 'Stop'
-if ($RelayBench -and $RelayAuto) { throw 'Choose one relay bench mode.' }
-if ($Board -ne 'controller' -and ($RelayBench -or $RelayAuto)) {
-    throw 'Relay modes are available for the controller only.'
-}
 $localRoot = Join-Path $env:LOCALAPPDATA 'SmartHeat'
 $sourceRoot = Join-Path $localRoot 'workspace'
 $repo = (Get-Item (Join-Path $PSScriptRoot '..')).FullName
@@ -38,12 +31,7 @@ function Invoke-Checked {
 
 $source = Join-Path $sourceRoot "firmware\$Board"
 if ($Board -eq 'controller') {
-    $buildName = if ($RelayBench) { 'esp-relay-bench-build' }
-        elseif ($RelayAuto) { 'esp-relay-auto-build' }
-        else { 'esp-build' }
-    $relayBenchOption = if ($RelayBench) { 'ON' } else { 'OFF' }
-    $relayAutoOption = if ($RelayAuto) { 'ON' } else { 'OFF' }
-    $build = Join-Path $localRoot $buildName
+    $build = Join-Path $localRoot 'esp-build'
     $idf = 'C:\Espressif\frameworks\esp-idf-v5.5.4'
     $env:IDF_TOOLS_PATH = 'C:\Espressif'
 
@@ -57,8 +45,7 @@ if ($Board -eq 'controller') {
         # Отдельный sdkconfig применяет новые значения к прежним каталогам сборки.
         Invoke-Checked cmake @('-G', 'Ninja', '-S', $source, '-B', $build,
             '-DESP_PLATFORM=1', '-DPYTHON_DEPS_CHECKED=1', "-DPYTHON=$python",
-            "-DSDKCONFIG=$build/sdkconfig.ota", "-DSMARTHEAT_RELAY_BENCH=$relayBenchOption",
-            "-DSMARTHEAT_RELAY_AUTO=$relayAutoOption",
+            "-DSDKCONFIG=$build/sdkconfig.ota",
             "-DSMARTHEAT_LOCAL_CONFIG=$localRoot/controller.local.json",
             "-DSMARTHEAT_OTA_DIR=$localRoot/ota")
     }

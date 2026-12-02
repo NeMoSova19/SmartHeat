@@ -40,6 +40,7 @@ HEAT_REASONS = {
     "maintenance": "Обслуживание контроллера",
 }
 SETTINGS_FIELDS = ("enabled", "setpoint_centi_c", "hysteresis_centi_c")
+HEAT_MODES = {"relay_auto": "Управление котлом", "simulation": "Симуляция"}
 TIMING_FIELDS = (
     ("startup_delay_s", "Пауза после запуска"),
     ("minimum_off_s", "Мин. время ВЫКЛ"),
@@ -129,6 +130,9 @@ class HeatingPanel(ttk.Frame):
         self.reset_button.grid(row=1, column=4, padx=(0, 6))
         self.off_button = ttk.Button(controls, text="Выключить автоматику", command=self.turn_off)
         self.off_button.grid(row=1, column=5)
+        self.mode_choice = ttk.Combobox(controls, values=list(HEAT_MODES.values()), width=22, state="disabled")
+        self.mode_choice.grid(row=1, column=6, padx=(10, 0))
+        self.mode_choice.bind("<<ComboboxSelected>>", self.select_mode)
         timing_controls = ttk.Frame(self, style="Surface.TFrame")
         timing_controls.grid(row=4, column=0, columnspan=2, sticky="w", pady=(8, 0))
         self.timing_values = {key: tk.StringVar() for key, _ in TIMING_FIELDS}
@@ -157,10 +161,14 @@ class HeatingPanel(ttk.Frame):
     def set_feedback(self, text, style="Muted"):
         self.feedback.configure(text=text or " ", style=f"{style}.Surface.TLabel")
 
+    def select_mode(self, _event):
+        self.enabled.set(False)
+
     def update_controls(self):
         editable = self.current is not None and self.applied is not None and not self.saving
         for widget in (self.toggle, *self.entries):
             widget.state(["!disabled" if editable else "disabled"])
+        self.mode_choice.configure(state="readonly" if editable and "mode" in self.applied else "disabled")
         timings_available = self.applied is not None and all(key in self.applied for key in self.timing_values)
         for widget in self.timing_entries:
             widget.state(["!disabled" if editable and timings_available else "disabled"])
@@ -177,6 +185,7 @@ class HeatingPanel(ttk.Frame):
             return
         self.loading_fields = True
         self.enabled.set(settings["enabled"])
+        self.mode_choice.set(HEAT_MODES.get(settings.get("mode"), ""))
         self.setpoint.set(format_value(settings["setpoint_centi_c"], 100, 2))
         self.hysteresis.set(format_value(settings["hysteresis_centi_c"], 100, 2))
         for key, variable in self.timing_values.items():
@@ -195,7 +204,7 @@ class HeatingPanel(ttk.Frame):
             self.reason.configure(text="")
         else:
             automatic = heating.get("mode") == "relay_auto"
-            self.mode.set("Стенд с реле" if automatic else "Симуляция")
+            self.mode.set(HEAT_MODES.get(heating.get("mode"), ""))
             node_id = heating.get("node_id")
             name = self.names.get(node_id, node_id) if node_id else "Температура комнат"
             requested = "ВКЛ" if heating.get("requested") else "ВЫКЛ"
@@ -218,6 +227,8 @@ class HeatingPanel(ttk.Frame):
             writable = all(key in heating for key in SETTINGS_FIELDS) and heating["setpoint_centi_c"] is not None
             previous = self.applied
             self.applied = {key: heating[key] for key in SETTINGS_FIELDS} if writable else None
+            if writable and heating.get("mode_selectable") and heating.get("mode") in HEAT_MODES:
+                self.applied["mode"] = heating["mode"]
             if writable and all(key in heating for key in self.timing_values):
                 self.applied.update((key, heating[key]) for key in self.timing_values)
             if self.applied is None and not self.saving:
@@ -245,8 +256,18 @@ class HeatingPanel(ttk.Frame):
         except ValueError as error:
             self.set_feedback(str(error), "Error")
             return
-        if self.current.get("mode") == "relay_auto" and settings["enabled"] and not self.applied["enabled"]:
-            if not messagebox.askyesno("Включить автоматику", "Контроллер сможет включить реле стенда.",
+        mode = self.current.get("mode")
+        if "mode" in self.applied:
+            selected = self.mode_choice.get()
+            settings["mode"] = next((key for key, name in HEAT_MODES.items() if name == selected), None)
+            if settings["mode"] is None:
+                self.set_feedback("Выберите режим отопления", "Warning")
+                return
+            if settings["mode"] != mode and settings["enabled"]:
+                self.set_feedback("Примените смену режима при выключенной автоматике", "Warning")
+                return
+        if mode == "relay_auto" and settings["enabled"] and not self.applied["enabled"]:
+            if not messagebox.askyesno("Включить автоматику", "Контроллер сможет подавать запрос отопления на котёл.",
                                       parent=self.winfo_toplevel()):
                 return
             if self.current is None or self.current.get("mode") != "relay_auto":
@@ -346,7 +367,7 @@ class TransitionWindow(tk.Toplevel):
                     temperature += " (устар.)"
                 rows.append((stamp.strftime("%d.%m.%Y %H:%M:%S"), "ВКЛ" if entry["requested"] else "ВЫКЛ",
                              temperature, HEAT_REASONS.get(entry["reason"], entry["reason"])))
-            mode = "Стенд с реле" if data["mode"] == "relay_auto" else "Симуляция"
+            mode = HEAT_MODES.get(data["mode"], data["mode"])
             self.responses.put((entries, rows, mode if rows else f"{mode} · Переходов пока нет"))
         except CONNECTION_ERRORS as error:
             unsupported = isinstance(error, ControllerError) and error.status == 404

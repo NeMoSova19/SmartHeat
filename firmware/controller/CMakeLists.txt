@@ -1,17 +1,10 @@
 cmake_minimum_required(VERSION 3.16)
 
 set(IDF_TARGET esp32s3 CACHE STRING "SmartHeat controller chip")
-if(SMARTHEAT_RELAY_BENCH)
-    set(SMARTHEAT_PROFILE bench)
-elseif(SMARTHEAT_RELAY_AUTO)
-    set(SMARTHEAT_PROFILE auto)
-else()
-    set(SMARTHEAT_PROFILE sim)
-endif()
 execute_process(COMMAND git rev-parse --short=12 HEAD
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" OUTPUT_VARIABLE source_revision
     OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
-set(PROJECT_VER "${SMARTHEAT_PROFILE}-${source_revision}")
+set(PROJECT_VER "main-${source_revision}")
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(smartheat_controller)
 if(NOT CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE OR NOT CONFIG_PARTITION_TABLE_CUSTOM OR

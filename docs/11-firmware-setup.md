@@ -110,21 +110,19 @@ python .\tools\telemetry.py 192.168.0.78
 Во вкладке «Спутники» задаются хранимые на ESP32 имена, участие и веса.
 [Настройка PID и выбор температуры](04-control-algorithm.md).
 
-Обычная сборка запускает симуляцию. Сборка `-RelayAuto` предназначена для
-сквозной проверки с мультиметром на `COM–NO` и отключённым котлом.
-Она хранится в отдельном каталоге `esp-relay-auto-build`.
-
-```powershell
-.\tools\firmware.ps1 controller build -RelayAuto
-.\tools\firmware.ps1 controller flash -RelayAuto -Port COM6
-```
+Сборка `main` содержит оба режима. В панели «Отопление» выберите «Симуляция»
+или «Управление котлом» и примените изменение. Затем включите автоматику
+отдельным действием. Для проверки на подключённом контроллере выберите
+симуляцию и сравните расчётный запрос с полем команды реле.
 
 Подставьте адрес контроллера и считайте фактическое состояние перед настройкой.
 
 ```powershell
 $heatingUrl = 'http://192.0.2.10/api/v1/heating'
 Invoke-RestMethod -Uri $heatingUrl
-$settings = @{ enabled = $true; setpoint_centi_c = 2350; hysteresis_centi_c = 30 }
+$settings = @{ enabled = $false; mode = 'simulation'; setpoint_centi_c = 2350; hysteresis_centi_c = 30 }
+Invoke-RestMethod -Uri $heatingUrl -Method Put -ContentType 'application/json' -Body ($settings | ConvertTo-Json)
+$settings.enabled = $true
 Invoke-RestMethod -Uri $heatingUrl -Method Put -ContentType 'application/json' -Body ($settings | ConvertTo-Json)
 ```
 
@@ -150,32 +148,11 @@ ctest --test-dir build-tests --output-on-failure
 
 <a id="relay-bench-test"></a>
 
-### Проверка реле на отдельном стенде
+### Результаты проверки реле на отдельном стенде
 
-Подключите управление модулем по [схеме стенда](02-hardware.md#relay-module).
-При отключённом котле подключите мультиметр в режиме прозвонки к `COM–NO`.
-Соберите и запишите стендовый образ. Параметр `-RelayBench` указывает на
-отдельную папку сборки `esp-relay-bench-build`.
-
-```powershell
-.\tools\firmware.ps1 controller build -RelayBench
-.\tools\firmware.ps1 controller flash -RelayBench -Port COM6
-```
-
-При запуске контроллер устанавливает GPIO21 в OFF. Откройте USB-порт
-с окончанием строки LF. Для проверки порта отправьте `relay status`.
-Ответ `READY GPIO21=0` показывает, что контроллер держит выход в OFF.
-
-```powershell
-python -m serial.tools.miniterm COM6 115200 --eol LF --dtr 0 --rts 0
-```
-
-Команды `relay pulse 10` и `relay pulse 30` включают один импульс указанной
-длительности в секундах. Для проверки сброса нажмите `RESET/EN`, пока реле
-включено. Для проверки потери питания отключите USB во время импульса и
-верните питание после проверки контактов. В обоих случаях по прозвонке
-проверьте размыкание `COM–NO` и отсутствие повторного замыкания после запуска.
-По завершении запишите обычную прошивку через `controller flash` без `-RelayBench`.
+Результаты ниже относятся к прежней стендовой прошивке и сняты с отключённым
+котлом. В `main` состояние выхода видно через монитор и API, расчёт
+проверяется в [режиме симуляции](#heat-simulation-setup).
 
 2 декабря 2026 года при проверке 10-секундного импульса журнал показал
 `pulse_ms=10003`, а мультиметр подтвердил замыкание `COM–NO` на время
@@ -197,12 +174,11 @@ python -m serial.tools.miniterm COM6 115200 --eol LF --dtr 0 --rts 0
 ## Настройка ESP-IDF и OTA контроллера
 
 Команда `configure` генерирует `sdkconfig.ota` через ESP-IDF Kconfig.
-`menuconfig` открывает тот же конфигуратор для выбранного профиля. Постоянные
+`menuconfig` открывает тот же конфигуратор. Постоянные
 настройки проекта хранятся в [sdkconfig.defaults](../firmware/controller/sdkconfig.defaults).
 Включены Wi‑Fi STA, совместная работа Wi‑Fi и BLE, пассивное сканирование
-NimBLE, HTTPS, двухслотовая OTA и откат загрузчика. Добавьте `-RelayAuto`,
-чтобы настраивать профиль с физическим выходом. У каждого профиля свой каталог
-сборки и `sdkconfig.ota`. Ручной USB-профиль `-RelayBench` OTA не обслуживает.
+NimBLE, HTTPS, двухслотовая OTA и откат загрузчика. Сборка `main` использует
+каталог `esp-build` и общую конфигурацию для обоих режимов работы.
 
 ```powershell
 .\tools\firmware.ps1 controller configure
@@ -222,15 +198,15 @@ NimBLE, HTTPS, двухслотовая OTA и откат загрузчика. 
 | `otadata` | `0xC10000` | 8 КиБ |
 | Свободная область | `0xC12000` | ≈3,93 МиБ |
 
-При переходе на OTA выполните одну полную запись по USB командой `controller flash`,
+При переходе на `main` выполните одну полную запись по USB командой `controller flash`,
 которая запишет загрузчик, таблицу, начальный `otadata` и приложение. Стирание
 всей flash не требуется, NVS сохраняется. Номер COM-порта определите по
-[инструкции USB](#controller-usb). Для профиля `auto` укажите `-RelayAuto` и
-в сборке, и при записи. Полный USB `flash` сбрасывает выбор OTA-слота.
+[инструкции USB](#controller-usb). Полный USB `flash` сбрасывает выбор OTA-слота.
+Прежние стендовые сборки проверяют собственный префикс версии и отклоняют
+образ `main` при OTA.
 
-Для последующих обновлений достаточно собрать образ того же профиля и передать
-его по [локальному OTA API](03-communication.md#ota). Для профиля `auto`
-используйте папку `esp-relay-auto-build`. Подставьте текущий IP контроллера.
+Для последующих обновлений достаточно собрать образ `main` и передать
+его по [локальному OTA API](03-communication.md#ota). Подставьте текущий IP контроллера.
 
 ```powershell
 python .\tools\ota.py 192.168.0.78 status
@@ -242,7 +218,7 @@ python .\tools\ota.py 192.168.0.78 rollback
 `%LOCALAPPDATA%\SmartHeat\ota`. Сохраняйте его для следующих сборок и доступа
 к уже прошитой плате. Образ содержит локальные учётные данные Wi‑Fi и OTA,
 поэтому хранится вне публичного репозитория. Для проверки переключения
-слотов используйте два разных образа одного профиля.
+слотов используйте две разные сборки `main`.
 
 На плате предстоит проверить успешное обновление, повреждённый образ, обрыв
 связи при записи, автоматический откат после сброса во время самопроверки и

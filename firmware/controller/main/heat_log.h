@@ -62,4 +62,4 @@ private:
     std::size_t count{};
 };
 
-int64_t read_heat_transitions(HeatTransitionLog &log);
+int64_t read_heat_transitions(HeatTransitionLog &log, HeatMode &mode);

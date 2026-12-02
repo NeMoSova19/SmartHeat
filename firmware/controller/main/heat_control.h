@@ -1,6 +1,11 @@
 #pragma once
 
+#include <optional>
+
 #include "satellites.h"
+
+enum class HeatMode { relay_auto, simulation };
+enum class HeatSettingsResult { saved, disable_to_change_mode, maintenance, storage_failed };
 
 enum class HeatReason {
     unconfigured,
@@ -41,6 +46,12 @@ struct HeatSettings {
 struct HeatSettingsUpdate {
     HeatSettings settings{};
     bool includes_timings{};
+    std::optional<HeatMode> mode;
+
+    constexpr bool allows_mode(HeatMode current) const
+    {
+        return !settings.enabled || !mode || *mode == current;
+    }
 };
 
 struct HeatDecision {
@@ -70,7 +81,13 @@ struct HeatSnapshot {
     int64_t duty_interval_ms{};
     const char *profile{"manual"};
     int64_t override_until_utc_s{};
+    HeatMode mode{HeatMode::relay_auto};
 };
+
+constexpr bool heat_relay_command(HeatMode mode, const HeatDecision &decision)
+{
+    return mode == HeatMode::relay_auto && decision.requested;
+}
 
 constexpr bool valid_heat_delay(int seconds)
 {
@@ -154,9 +171,10 @@ constexpr HeatDecision evaluate_heat(HeatState &state, const SatelliteReading &r
 }
 
 const char *heat_reason_name(HeatReason reason);
-const char *heat_mode_name();
+const char *heat_mode_name(HeatMode mode);
 HeatSnapshot heat_snapshot();
-bool update_heat_settings(const HeatSettingsUpdate &update, HeatSnapshot &snapshot);
+HeatSettingsResult update_heat_settings(const HeatSettingsUpdate &update);
+void init_heat_output();
 void start_heat_control(bool maintenance = false);
 void notify_heat_control();
 void set_heat_maintenance(bool enabled);

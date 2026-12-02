@@ -11,14 +11,22 @@ int main()
     HeatSettingsUpdate update{};
     const auto &settings = update.settings;
     if (parse_heat_settings(valid.data(), valid.size(), update) || !settings.enabled || update.includes_timings ||
-        settings.setpoint_centi_c != 2350 || settings.hysteresis_centi_c != 30) {
+        update.mode || settings.setpoint_centi_c != 2350 || settings.hysteresis_centi_c != 30) {
         std::fputs("Valid settings did not round-trip\n", stderr);
+        return 1;
+    }
+    constexpr std::string_view simulation =
+        R"({"setpoint_centi_c":2350,"hysteresis_centi_c":30,"enabled":true,"mode":"simulation"})";
+    if (parse_heat_settings(simulation.data(), simulation.size(), update) || update.mode != HeatMode::simulation ||
+        update.allows_mode(HeatMode::relay_auto) || !update.allows_mode(HeatMode::simulation)) {
+        std::fputs("An enabled request must not change the active mode\n", stderr);
         return 1;
     }
     constexpr std::string_view boundary =
         R"({"hysteresis_centi_c":100,"setpoint_centi_c":1500,"enabled":false,)"
-        R"("startup_delay_s":42,"minimum_off_s":3600,"minimum_on_s":0}   )";
+        R"("startup_delay_s":42,"minimum_off_s":3600,"minimum_on_s":0,"mode":"relay_auto"}   )";
     if (parse_heat_settings(boundary.data(), boundary.size(), update) || settings.enabled || !update.includes_timings ||
+        update.mode != HeatMode::relay_auto || !update.allows_mode(HeatMode::simulation) ||
         settings.setpoint_centi_c != 1500 || settings.hysteresis_centi_c != 100 ||
         settings.timings.startup_delay_s != 42 || settings.timings.minimum_off_s != 3600 ||
         settings.timings.minimum_on_s != 0) {
@@ -40,6 +48,8 @@ int main()
         {R"({"enabled":[[[[[true]]]]],"setpoint_centi_c":2350,"hysteresis_centi_c":0})", "invalid_settings"},
         {R"({"enabled":true,"setpoint_centi_c":2350})", "invalid_settings"},
         {R"({"enabled":true,"setpoint_centi_c":2350,"hysteresis_centi_c":0,"other":1})", "invalid_settings"},
+        {R"({"enabled":false,"setpoint_centi_c":2350,"hysteresis_centi_c":0,"mode":"auto"})", "invalid_settings"},
+        {R"({"enabled":false,"setpoint_centi_c":2350,"hysteresis_centi_c":0,"mode":1})", "invalid_settings"},
         {R"({"enabled":true,"enabled":false,"setpoint_centi_c":2350})", "invalid_settings"},
         {R"({"enabled":1,"setpoint_centi_c":2350,"hysteresis_centi_c":0})", "invalid_settings"},
         {R"({"Enabled":true,"setpoint_centi_c":2350,"hysteresis_centi_c":0})", "invalid_settings"},
@@ -60,7 +70,7 @@ int main()
         const char *error = parse_heat_settings(test.input.data(), test.input.size(), update);
         if (!error || std::strcmp(error, test.error) || settings.enabled ||
             settings.setpoint_centi_c != 1500 || settings.hysteresis_centi_c != 100 ||
-            !update.includes_timings || settings.timings.startup_delay_s != 42) {
+            !update.includes_timings || update.mode != HeatMode::relay_auto || settings.timings.startup_delay_s != 42) {
             std::fprintf(stderr, "Unexpected result for input '%.*s'\n",
                          static_cast<int>(test.input.size()), test.input.data());
             return 1;

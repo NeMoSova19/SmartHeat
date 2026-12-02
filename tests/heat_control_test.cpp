@@ -147,6 +147,14 @@ constexpr bool test_maintenance_overrides_minimum_on()
            resumed.minimum_off_remaining_ms == 19'000;
 }
 
+constexpr bool test_simulated_request_keeps_relay_off()
+{
+    HeatState state{};
+    const auto request = evaluate_heat(state, sample(second), settings, second);
+    return request.requested && !heat_relay_command(HeatMode::simulation, request) &&
+           heat_relay_command(HeatMode::relay_auto, request);
+}
+
 constexpr bool test_transition_log()
 {
     HeatTransitionLog log;
@@ -178,6 +186,7 @@ static_assert(test_hysteresis());
 static_assert(test_stale_and_recovery());
 static_assert(test_disable_and_sensor_error());
 static_assert(test_maintenance_overrides_minimum_on());
+static_assert(test_simulated_request_keeps_relay_off());
 static_assert(test_transition_log());
 
 bool test_pid_pulses(double duty)

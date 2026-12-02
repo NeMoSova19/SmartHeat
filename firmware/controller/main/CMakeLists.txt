@@ -1,13 +1,7 @@
-if(SMARTHEAT_RELAY_BENCH AND SMARTHEAT_RELAY_AUTO)
-    message(FATAL_ERROR "SmartHeat: выберите один режим стенда с реле")
-endif()
 set(controller_sources "main.cpp" "satellites.cpp" "wifi.cpp" "lan_api.cpp" "heat_control.cpp" "heat_settings_json.cpp" "history.cpp" "network_time.cpp" "ota.cpp")
-if(SMARTHEAT_RELAY_BENCH)
-    list(APPEND controller_sources "relay_bench.cpp")
-endif()
 idf_component_register(SRCS ${controller_sources}
     PRIV_INCLUDE_DIRS "../../common" "${CMAKE_CURRENT_BINARY_DIR}"
-    PRIV_REQUIRES app_update bt esp_driver_gpio esp_driver_usb_serial_jtag esp_event esp_http_server esp_https_server esp_netif esp_timer esp_wifi json lwip mbedtls nvs_flash esp_hw_support spi_flash)
+    PRIV_REQUIRES app_update bt esp_driver_gpio esp_event esp_http_server esp_https_server esp_netif esp_timer esp_wifi json lwip mbedtls nvs_flash esp_hw_support spi_flash)
 
 if(NOT SMARTHEAT_OTA_DIR)
     set(SMARTHEAT_OTA_DIR "$ENV{LOCALAPPDATA}/SmartHeat/ota")
@@ -20,12 +14,6 @@ endif()
 foreach(file ota-cert.pem ota-key.pem ota-token.txt)
     target_add_binary_data(${COMPONENT_LIB} "${SMARTHEAT_OTA_DIR}/${file}" TEXT)
 endforeach()
-if(SMARTHEAT_RELAY_BENCH)
-    target_compile_definitions(${COMPONENT_LIB} PRIVATE SMARTHEAT_RELAY_BENCH=1)
-endif()
-if(SMARTHEAT_RELAY_AUTO)
-    target_compile_definitions(${COMPONENT_LIB} PRIVATE SMARTHEAT_RELAY_AUTO=1)
-endif()
 
 set(local_config "{}")
 if(SMARTHEAT_LOCAL_CONFIG)

@@ -326,9 +326,6 @@ void verify_ota_trial()
 
 bool start_ota_server(esp_netif_t *netif)
 {
-#if SMARTHEAT_RELAY_BENCH
-    return true;
-#else
     static httpd_handle_t server{};
     if (server) {
         return true;
@@ -371,5 +368,4 @@ bool start_ota_server(esp_netif_t *netif)
     }
     ESP_LOGI(tag, "OTA HTTPS ready on port 8443");
     return true;
-#endif
 }

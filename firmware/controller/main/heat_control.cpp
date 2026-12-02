@@ -2,6 +2,7 @@
 #include <cstring>
 #include <iterator>
 
+#include "driver/gpio.h"
 #include "esp_log.h"
 #include "esp_task_wdt.h"
 #include "esp_timer.h"
@@ -9,9 +10,6 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "nvs.h"
-#if SMARTHEAT_RELAY_AUTO
-#include "driver/gpio.h"
-#endif
 
 #include "heat_control.h"
 #include "heat_log.h"
@@ -32,21 +30,19 @@ struct StoredHeatSettings {
     HeatTimings timings{};
 };
 
-constexpr bool automatic_relay =
-#if SMARTHEAT_RELAY_AUTO
-    true;
 constexpr auto relay_pin = GPIO_NUM_21;
-#else
-    false;
-#endif
 TaskHandle_t control_task{};
 std::atomic<uint32_t> control_cycles{};
 bool maintenance{};
 constexpr int room_count = std::size(satellite_ids) - 1;
 StaticSemaphore_t control_mutex_storage{};
 SemaphoreHandle_t control_mutex{};
-HeatState state{};
-HeatTransitionLog transitions;
+struct HeatRun {
+    HeatState state;
+    HeatTransitionLog transitions;
+};
+HeatRun relay_run{};
+HeatRun simulation_run{};
 PidState pid;
 RegulationSnapshot regulation;
 bool observed_feedback{};
@@ -58,11 +54,12 @@ struct StoredRegulation {
     char selected_node[18]{};
 };
 bool settings_stored{};
-HeatSnapshot current{
-    {!automatic_relay && heat_room_node_id[0] != '\0', heat_setpoint_centi_c, 0},
-    {},
-    false,
-};
+HeatSnapshot current{{false, heat_setpoint_centi_c, 0}, {}, false};
+
+HeatRun &active_run()
+{
+    return current.mode == HeatMode::relay_auto ? relay_run : simulation_run;
+}
 
 template <typename Record>
 esp_err_t load_record(nvs_handle_t storage, const char *key, Record &record)
@@ -225,7 +222,9 @@ int scheduled_setpoint(int base, int64_t utc_s)
 // Вызывается под мьютексом, чтобы команда реле и снимок API менялись вместе.
 void refresh_control()
 {
-    const auto previous = current.decision;
+    auto &run = active_run();
+    auto &state = run.state;
+    const auto previous = state.decision;
     const auto now_us = esp_timer_get_time();
     const auto &params = regulation.settings;
     const auto feedback = control_feedback(params, now_us);
@@ -255,22 +254,22 @@ void refresh_control()
     if (!configured && !maintenance) {
         next.reason = HeatReason::unconfigured;
     }
-#if SMARTHEAT_RELAY_AUTO
-    if (current.relay_commanded != next.requested) {
-        ESP_ERROR_CHECK(gpio_set_level(relay_pin, next.requested));
-        current.relay_commanded = next.requested;
+    const bool command = heat_relay_command(current.mode, next);
+    const bool relay_changed = current.relay_commanded != command;
+    if (relay_changed) {
+        ESP_ERROR_CHECK(gpio_set_level(relay_pin, command));
+        current.relay_commanded = command;
     }
-#endif
     current.decision = next;
     current.effective_setpoint = settings.setpoint_centi_c;
     current.feedback = reading;
     current.node_id = feedback.node >= 0 ? satellite_ids[feedback.node + 1] : nullptr;
     current.requested_permille = params.pid ? static_cast<int>(pid.duty * 1000 + 0.5) : next.requested * 1000;
     current.override_until_utc_s = regulation.override_until_utc_s;
-    transitions.record(previous, next, reading, now_us);
+    run.transitions.record(previous, next, reading, now_us);
     const auto node = feedback.node >= 0 ? static_cast<uint8_t>(feedback.node) : no_history_node;
-    if (previous.requested != next.requested) {
-        record_event(next.requested ? EventCode::relay_on : EventCode::relay_off, node,
+    if (relay_changed) {
+        record_event(command ? EventCode::relay_on : EventCode::relay_off, node,
                      static_cast<uint8_t>(next.reason), reading, now_us);
     }
     if (configured && (feedback_available != fresh || (!observed_feedback && settings.enabled))) {
@@ -282,8 +281,8 @@ void refresh_control()
         feedback_available = fresh;
     }
     if (previous.reason != next.reason || previous.requested != next.requested) {
-        ESP_LOGI(tag, "mode=%s requested=%s reason=%s",
-                 heat_mode_name(), next.requested ? "ON" : "OFF", heat_reason_name(next.reason));
+        ESP_LOGI(tag, "mode=%s requested=%s relay=%s reason=%s", heat_mode_name(current.mode),
+                 next.requested ? "ON" : "OFF", command ? "ON" : "OFF", heat_reason_name(next.reason));
     }
 }
 
@@ -324,9 +323,9 @@ const char *heat_reason_name(HeatReason reason)
     return "unconfigured";
 }
 
-const char *heat_mode_name()
+const char *heat_mode_name(HeatMode mode)
 {
-    return automatic_relay ? "relay_auto" : "simulation";
+    return mode == HeatMode::relay_auto ? "relay_auto" : "simulation";
 }
 
 HeatSnapshot heat_snapshot()
@@ -335,7 +334,7 @@ HeatSnapshot heat_snapshot()
     auto snapshot = current;
     const auto now_ms = esp_timer_get_time() / 1000;
     snapshot.duty_interval_ms = std::min<int64_t>(now_ms, regulation.settings.window_s * 1000LL);
-    snapshot.applied_permille = transitions.duty_permille(now_ms - snapshot.duty_interval_ms, now_ms);
+    snapshot.applied_permille = active_run().transitions.duty_permille(now_ms - snapshot.duty_interval_ms, now_ms);
     xSemaphoreGive(control_mutex);
     return snapshot;
 }
@@ -389,19 +388,25 @@ OverrideResult update_temperature_override(int centi_c)
     return result;
 }
 
-int64_t read_heat_transitions(HeatTransitionLog &log)
+int64_t read_heat_transitions(HeatTransitionLog &log, HeatMode &mode)
 {
     xSemaphoreTake(control_mutex, portMAX_DELAY);
-    log = transitions;
+    log = active_run().transitions;
+    mode = current.mode;
     const auto uptime_ms = esp_timer_get_time() / 1000;
     xSemaphoreGive(control_mutex);
     return uptime_ms;
 }
 
-bool update_heat_settings(const HeatSettingsUpdate &update, HeatSnapshot &snapshot)
+HeatSettingsResult update_heat_settings(const HeatSettingsUpdate &update)
 {
     xSemaphoreTake(control_mutex, portMAX_DELAY);
     auto settings = update.settings;
+    if (!update.allows_mode(current.mode) || (maintenance && settings.enabled)) {
+        const auto result = maintenance ? HeatSettingsResult::maintenance : HeatSettingsResult::disable_to_change_mode;
+        xSemaphoreGive(control_mutex);
+        return result;
+    }
     if (!update.includes_timings) {
         settings.timings = current.settings.timings;
     }
@@ -412,11 +417,11 @@ bool update_heat_settings(const HeatSettingsUpdate &update, HeatSnapshot &snapsh
     const bool saved = save_settings(settings);
     if (saved) {
         current.settings = settings;
+        current.mode = update.mode.value_or(current.mode);
         refresh_control();
-        snapshot = current;
     }
     xSemaphoreGive(control_mutex);
-    return saved;
+    return saved ? HeatSettingsResult::saved : HeatSettingsResult::storage_failed;
 }
 
 void notify_heat_control()
@@ -439,16 +444,18 @@ uint32_t heat_control_cycles()
     return control_cycles.load();
 }
 
-void start_heat_control(bool initially_in_maintenance)
+void init_heat_output()
 {
-#if SMARTHEAT_RELAY_AUTO
     ESP_ERROR_CHECK(gpio_set_level(relay_pin, 0));
     gpio_config_t config{};
     config.pin_bit_mask = 1ULL << relay_pin;
     config.mode = GPIO_MODE_OUTPUT;
     config.pull_down_en = GPIO_PULLDOWN_ENABLE;
     ESP_ERROR_CHECK(gpio_config(&config));
-#endif
+}
+
+void start_heat_control(bool initially_in_maintenance)
+{
     load_settings();
     regulation.settings.room_index = node_index(heat_room_node_id);
     StoredRegulation stored{};
@@ -459,9 +466,7 @@ void start_heat_control(bool initially_in_maintenance)
             regulation = stored.snapshot;
         }
     }
-    if (automatic_relay) {
-        state.startup_until_us = esp_timer_get_time() + current.settings.timings.startup_delay_s * heat_second_us;
-    }
+    relay_run.state.startup_until_us = esp_timer_get_time() + current.settings.timings.startup_delay_s * heat_second_us;
     control_mutex = xSemaphoreCreateMutexStatic(&control_mutex_storage);
     configASSERT(control_mutex);
     maintenance = initially_in_maintenance;
