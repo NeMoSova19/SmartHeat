@@ -16,6 +16,7 @@ enum class HeatReason {
     below_setpoint,
     pid_pulse,
     pid_idle,
+    maintenance,
 };
 
 constexpr int heat_setpoint_min_centi_c = 1500;
@@ -93,7 +94,7 @@ constexpr int64_t heat_remaining_ms(int64_t until_us, int64_t now_us)
 
 constexpr HeatDecision evaluate_heat(HeatState &state, const SatelliteReading &reading,
                                      const HeatSettings &settings, int64_t now_us,
-                                     const bool *pid_request = nullptr)
+                                     const bool *pid_request = nullptr, bool maintenance = false)
 {
     HeatDecision next{};
     const auto &timings = settings.timings;
@@ -101,7 +102,9 @@ constexpr HeatDecision evaluate_heat(HeatState &state, const SatelliteReading &r
     const auto on_until_us = state.last_on_us + timings.minimum_on_s * heat_second_us;
     const auto off_until_us = state.last_off_us + timings.minimum_off_s * heat_second_us;
     next.startup_delay_remaining_ms = heat_remaining_ms(state.startup_until_us, now_us);
-    if (!settings.enabled) {
+    if (maintenance) {
+        next.reason = HeatReason::maintenance;
+    } else if (!settings.enabled) {
         next.reason = HeatReason::disabled;
     } else {
         switch (reading_status(reading, now_us)) {
@@ -154,5 +157,7 @@ const char *heat_reason_name(HeatReason reason);
 const char *heat_mode_name();
 HeatSnapshot heat_snapshot();
 bool update_heat_settings(const HeatSettingsUpdate &update, HeatSnapshot &snapshot);
-void start_heat_control();
+void start_heat_control(bool maintenance = false);
 void notify_heat_control();
+void set_heat_maintenance(bool enabled);
+uint32_t heat_control_cycles();

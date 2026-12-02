@@ -1,4 +1,5 @@
 #include <cstring>
+#include <atomic>
 
 #include "esp_event.h"
 #include "esp_log.h"
@@ -7,12 +8,14 @@
 #include "esp_wifi.h"
 #include "local_config.h"
 #include "network_time.h"
+#include "ota.h"
 
-void start_lan_api(esp_netif_t *netif);
+bool start_lan_api(esp_netif_t *netif);
 
 namespace {
 constexpr char tag[] = "wifi";
 esp_timer_handle_t reconnect_timer;
+std::atomic<bool> network_ready{};
 
 void connect(void *)
 {
@@ -28,16 +31,24 @@ void on_event(void *, esp_event_base_t base, int32_t id, void *data)
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
         connect(nullptr);
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        network_ready = false;
         const auto &event = *static_cast<wifi_event_sta_disconnected_t *>(data);
         ESP_LOGW(tag, "Disconnected (reason=%u), retry in 5 s", event.reason);
         esp_timer_start_once(reconnect_timer, 5'000'000);
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         const auto &event = *static_cast<ip_event_got_ip_t *>(data);
         ESP_LOGI(tag, "Connected, IP " IPSTR, IP2STR(&event.ip_info.ip));
-        start_lan_api(event.esp_netif);
+        const bool lan_ready = start_lan_api(event.esp_netif);
+        const bool ota_ready = start_ota_server(event.esp_netif);
+        network_ready = lan_ready && ota_ready;
         start_network_time();
     }
 }
+}
+
+bool ota_network_ready()
+{
+    return network_ready.load();
 }
 
 void start_wifi()

@@ -132,6 +132,21 @@ constexpr bool test_disable_and_sensor_error()
            error.minimum_off_remaining_ms == 180'000;
 }
 
+constexpr bool test_maintenance_overrides_minimum_on()
+{
+    HeatState state{};
+    const HeatSettings custom{true, 2350, 30, {0, 20, 60}};
+    const bool pid_requested = true;
+    if (!evaluate_heat(state, sample(second), custom, second, &pid_requested).requested) {
+        return false;
+    }
+    const auto stopped = evaluate_heat(state, sample(2 * second), custom, 2 * second, &pid_requested, true);
+    const auto resumed = evaluate_heat(state, sample(3 * second), custom, 3 * second, &pid_requested);
+    return !stopped.requested && stopped.reason == HeatReason::maintenance &&
+           !resumed.requested && resumed.reason == HeatReason::minimum_off &&
+           resumed.minimum_off_remaining_ms == 19'000;
+}
+
 constexpr bool test_transition_log()
 {
     HeatTransitionLog log;
@@ -162,6 +177,7 @@ static_assert(test_configurable_minimum_times());
 static_assert(test_hysteresis());
 static_assert(test_stale_and_recovery());
 static_assert(test_disable_and_sensor_error());
+static_assert(test_maintenance_overrides_minimum_on());
 static_assert(test_transition_log());
 
 bool test_pid_pulses(double duty)

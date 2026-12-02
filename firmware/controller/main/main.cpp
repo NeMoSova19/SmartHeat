@@ -6,6 +6,7 @@
 #include "heat_control.h"
 #include "history.h"
 #include "nvs_flash.h"
+#include "ota.h"
 #include "satellites.h"
 
 void start_wifi();
@@ -30,10 +31,14 @@ extern "C" void app_main()
         ESP_LOGW(tag, "Flash size probe failed");
     }
 
+    const bool trial = begin_ota_trial();
     ESP_ERROR_CHECK(nvs_flash_init());
     start_history();
     load_satellite_configs();
-    start_heat_control();
+    start_heat_control(trial);
     start_satellite_scan();
     start_wifi();
+    if (trial) {
+        verify_ota_trial();
+    }
 }

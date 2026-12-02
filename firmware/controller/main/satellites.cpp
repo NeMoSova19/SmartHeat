@@ -1,5 +1,6 @@
 #include <array>
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 
@@ -126,6 +127,12 @@ void receive(const ble_gap_disc_desc &report)
 }
 
 void start_scan();
+std::atomic<bool> scan_ready{};
+
+void on_host_reset(int)
+{
+    scan_ready = false;
+}
 
 int on_gap(ble_gap_event *event, void *)
 {
@@ -147,8 +154,10 @@ void start_scan()
         result = ble_gap_disc(address_type, BLE_HS_FOREVER, &config, on_gap, nullptr);
     }
     if (result != 0) {
+        scan_ready = false;
         ESP_LOGE(tag, "Scan start failed: %d", result);
     } else {
+        scan_ready = true;
         ESP_LOGI(tag, "BLE scan started, paired IDs: %u", static_cast<unsigned>(std::size(satellite_ids) - 1));
     }
 }
@@ -207,6 +216,12 @@ void load_satellite_configs()
 void start_satellite_scan()
 {
     ESP_ERROR_CHECK(nimble_port_init());
+    ble_hs_cfg.reset_cb = on_host_reset;
     ble_hs_cfg.sync_cb = start_scan;
     nimble_port_freertos_init(run_host);
+}
+
+bool satellite_scan_ready()
+{
+    return scan_ready.load();
 }

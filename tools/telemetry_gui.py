@@ -37,6 +37,7 @@ HEAT_REASONS = {
     "below_setpoint": "Температура ниже уставки",
     "pid_pulse": "Импульс PID",
     "pid_idle": "Пауза между импульсами PID",
+    "maintenance": "Обслуживание контроллера",
 }
 SETTINGS_FIELDS = ("enabled", "setpoint_centi_c", "hysteresis_centi_c")
 TIMING_FIELDS = (

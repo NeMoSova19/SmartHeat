@@ -3,7 +3,7 @@ param(
     [ValidateSet('controller', 'satellite')]
     [string]$Board,
 
-    [ValidateSet('build', 'flash', 'monitor', 'openocd', 'gdb')]
+    [ValidateSet('build', 'configure', 'menuconfig', 'flash', 'monitor', 'openocd', 'gdb')]
     [string]$Action = 'build',
 
     [string]$Port,
@@ -53,14 +53,21 @@ if ($Board -eq 'controller') {
 
     . (Join-Path $idf 'export.ps1')
     $python = (Get-Command python).Source
+    if ($Action -in @('build', 'configure', 'menuconfig', 'flash')) {
+        # Отдельный sdkconfig применяет новые значения к прежним каталогам сборки.
+        Invoke-Checked cmake @('-G', 'Ninja', '-S', $source, '-B', $build,
+            '-DESP_PLATFORM=1', '-DPYTHON_DEPS_CHECKED=1', "-DPYTHON=$python",
+            "-DSDKCONFIG=$build/sdkconfig.ota", "-DSMARTHEAT_RELAY_BENCH=$relayBenchOption",
+            "-DSMARTHEAT_RELAY_AUTO=$relayAutoOption",
+            "-DSMARTHEAT_LOCAL_CONFIG=$localRoot/controller.local.json",
+            "-DSMARTHEAT_OTA_DIR=$localRoot/ota")
+    }
     switch ($Action) {
         'build' {
-            Invoke-Checked cmake @('-G', 'Ninja', '-S', $source, '-B', $build,
-                '-DESP_PLATFORM=1', '-DPYTHON_DEPS_CHECKED=1', "-DPYTHON=$python",
-                "-DSDKCONFIG=$build/sdkconfig", "-DSMARTHEAT_RELAY_BENCH=$relayBenchOption",
-                "-DSMARTHEAT_RELAY_AUTO=$relayAutoOption",
-                "-DSMARTHEAT_LOCAL_CONFIG=$localRoot/controller.local.json")
             Invoke-Checked cmake @('--build', $build)
+        }
+        'menuconfig' {
+            Invoke-Checked cmake @('--build', $build, '--target', 'menuconfig')
         }
         'flash' {
             $env:ESPPORT = $Port
@@ -82,6 +89,9 @@ if ($Board -eq 'controller') {
     return
 }
 
+if ($Action -in @('configure', 'menuconfig')) {
+    throw 'ESP-IDF configuration is available for the controller only.'
+}
 $build = Join-Path $localRoot 'satellite-build'
 $env:SMARTHEAT_CH592_SDK = Join-Path $localRoot 'ch592-sdk'
 $wchToolchain = 'C:\MounRiver\MRS_Community\toolchain'

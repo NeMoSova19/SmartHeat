@@ -1,7 +1,9 @@
+#include <atomic>
 #include <cstring>
 #include <iterator>
 
 #include "esp_log.h"
+#include "esp_task_wdt.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -38,6 +40,8 @@ constexpr auto relay_pin = GPIO_NUM_21;
     false;
 #endif
 TaskHandle_t control_task{};
+std::atomic<uint32_t> control_cycles{};
+bool maintenance{};
 constexpr int room_count = std::size(satellite_ids) - 1;
 StaticSemaphore_t control_mutex_storage{};
 SemaphoreHandle_t control_mutex{};
@@ -204,14 +208,14 @@ int scheduled_setpoint(int base, int64_t utc_s)
     if (settings.schedule && utc_s) {
         const auto period = schedule_period(settings, utc_s);
         current.profile = period.day ? "day" : "night";
-        if (regulation.override_until_utc_s && utc_s >= regulation.override_until_utc_s) {
+        if (utc_s < regulation.override_until_utc_s) {
+            return regulation.override_centi_c;
+        }
+        if (regulation.override_until_utc_s && !maintenance) {
             regulation.override_until_utc_s = 0;
             if (!save_regulation(regulation)) {
                 ESP_LOGW(tag, "Could not clear expired temperature override");
             }
-        }
-        if (regulation.override_until_utc_s) {
-            return regulation.override_centi_c;
         }
         return period.day ? settings.day_centi_c : settings.night_centi_c;
     }
@@ -232,7 +236,7 @@ void refresh_control()
     const bool configured = room_count > 0 && valid_heat_setpoint(settings.setpoint_centi_c);
     settings.enabled = settings.enabled && configured;
     bool pulse{};
-    if (params.pid && settings.enabled && fresh) {
+    if (!maintenance && params.pid && settings.enabled && fresh) {
         if (feedback.sources != previous_sources || feedback.node != previous_coldest) {
             pid = {};
         }
@@ -247,8 +251,8 @@ void refresh_control()
     }
     previous_sources = feedback.sources;
     previous_coldest = feedback.node;
-    auto next = evaluate_heat(state, reading, settings, now_us, params.pid ? &pulse : nullptr);
-    if (!configured) {
+    auto next = evaluate_heat(state, reading, settings, now_us, params.pid ? &pulse : nullptr, maintenance);
+    if (!configured && !maintenance) {
         next.reason = HeatReason::unconfigured;
     }
 #if SMARTHEAT_RELAY_AUTO
@@ -285,11 +289,14 @@ void refresh_control()
 
 void run_control(void *)
 {
+    ESP_ERROR_CHECK(esp_task_wdt_add(nullptr));
     for (;;) {
         xSemaphoreTake(control_mutex, portMAX_DELAY);
         refresh_control();
         xSemaphoreGive(control_mutex);
         check_sensor_events();
+        ++control_cycles;
+        ESP_ERROR_CHECK(esp_task_wdt_reset());
         // Ошибка и новый замер будят задачу, таймаут проверяет возраст даже без пакетов.
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
     }
@@ -312,6 +319,7 @@ const char *heat_reason_name(HeatReason reason)
         case HeatReason::below_setpoint: return "below_setpoint";
         case HeatReason::pid_pulse: return "pid_pulse";
         case HeatReason::pid_idle: return "pid_idle";
+        case HeatReason::maintenance: return "maintenance";
     }
     return "unconfigured";
 }
@@ -418,7 +426,20 @@ void notify_heat_control()
     }
 }
 
-void start_heat_control()
+void set_heat_maintenance(bool enabled)
+{
+    xSemaphoreTake(control_mutex, portMAX_DELAY);
+    maintenance = enabled;
+    refresh_control();
+    xSemaphoreGive(control_mutex);
+}
+
+uint32_t heat_control_cycles()
+{
+    return control_cycles.load();
+}
+
+void start_heat_control(bool initially_in_maintenance)
 {
 #if SMARTHEAT_RELAY_AUTO
     ESP_ERROR_CHECK(gpio_set_level(relay_pin, 0));
@@ -443,6 +464,7 @@ void start_heat_control()
     }
     control_mutex = xSemaphoreCreateMutexStatic(&control_mutex_storage);
     configASSERT(control_mutex);
+    maintenance = initially_in_maintenance;
     refresh_control();
     if (xTaskCreate(run_control, "heat_control", 4096, nullptr, 5, &control_task) != pdPASS) {
         ESP_ERROR_CHECK(ESP_ERR_NO_MEM);

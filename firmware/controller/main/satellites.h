@@ -37,3 +37,4 @@ SatelliteConfig satellite_config(std::size_t index);
 bool save_satellite_config(std::size_t index, const SatelliteConfig &config);
 void load_satellite_configs();
 void start_satellite_scan();
+bool satellite_scan_ready();

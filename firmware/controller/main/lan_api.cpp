@@ -36,6 +36,7 @@ constexpr char history_path[] = "/api/v1/history";
 constexpr char events_path[] = "/api/v1/events";
 constexpr std::size_t max_settings_body = 256;
 constexpr int satellite_count = std::size(satellite_ids) - 1;
+}
 
 bool from_home_subnet(httpd_req_t *request)
 {
@@ -69,6 +70,7 @@ bool from_home_subnet(httpd_req_t *request)
     return (address & ip.netmask.addr) == (ip.ip.addr & ip.netmask.addr);
 }
 
+namespace {
 const char *reading_status_name(ReadingStatus status)
 {
     switch (status) {
@@ -584,11 +586,11 @@ esp_err_t get_history(httpd_req_t *request)
 }
 }
 
-void start_lan_api(esp_netif_t *netif)
+bool start_lan_api(esp_netif_t *netif)
 {
     static httpd_handle_t server = nullptr;
     if (server) {
-        return;
+        return true;
     }
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.lru_purge_enable = true;
@@ -616,10 +618,11 @@ void start_lan_api(esp_netif_t *netif)
         }
         if (result == ESP_OK) {
             ESP_LOGI(tag, "HTTP API ready on port %u", config.server_port);
-            return;
+            return true;
         }
         httpd_stop(server);
         server = nullptr;
     }
     ESP_LOGE(tag, "HTTP API startup failed: %s", esp_err_to_name(result));
+    return false;
 }
