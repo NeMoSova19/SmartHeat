@@ -15,7 +15,7 @@ bool bounded_integer(const cJSON *item, int lower, int upper)
 }
 }
 
-const char *parse_heat_settings(const char *body, std::size_t size, HeatSettings &settings)
+const char *parse_heat_settings(const char *body, std::size_t size, HeatSettingsUpdate &update)
 {
     if (size == 0) {
         return "invalid_json";
@@ -41,7 +41,8 @@ const char *parse_heat_settings(const char *body, std::size_t size, HeatSettings
     if (end != body + size) {
         return "invalid_json";
     }
-    if (!cJSON_IsObject(root.get()) || cJSON_GetArraySize(root.get()) != 3) {
+    const int count = cJSON_GetArraySize(root.get());
+    if (!cJSON_IsObject(root.get()) || (count != 3 && count != 6)) {
         return "invalid_settings";
     }
     const auto *enabled = cJSON_GetObjectItemCaseSensitive(root.get(), "enabled");
@@ -52,6 +53,18 @@ const char *parse_heat_settings(const char *body, std::size_t size, HeatSettings
         !bounded_integer(hysteresis, 0, heat_hysteresis_max_centi_c)) {
         return "invalid_settings";
     }
-    settings = {cJSON_IsTrue(enabled) != 0, setpoint->valueint, hysteresis->valueint};
+    HeatSettingsUpdate parsed{{cJSON_IsTrue(enabled) != 0, setpoint->valueint, hysteresis->valueint}, count == 6};
+    if (parsed.includes_timings) {
+        const auto *startup = cJSON_GetObjectItemCaseSensitive(root.get(), "startup_delay_s");
+        const auto *off = cJSON_GetObjectItemCaseSensitive(root.get(), "minimum_off_s");
+        const auto *on = cJSON_GetObjectItemCaseSensitive(root.get(), "minimum_on_s");
+        if (!bounded_integer(startup, 0, heat_delay_max_s) ||
+            !bounded_integer(off, 0, heat_delay_max_s) ||
+            !bounded_integer(on, 0, heat_delay_max_s)) {
+            return "invalid_settings";
+        }
+        parsed.settings.timings = {startup->valueint, off->valueint, on->valueint};
+    }
+    update = parsed;
     return nullptr;
 }

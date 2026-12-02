@@ -167,20 +167,23 @@ ESP32-S3 обслуживает `GET /api/v1/telemetry` по HTTP на порт�
 | `relay_commanded` | Команда автоматического режима на GPIO21. В симуляции возвращается `false`. Положение контактов проверяется мультиметром |
 | `node_id` | ID комнатного спутника из локальной конфигурации |
 | `setpoint_centi_c`, `hysteresis_centi_c` | Уставка и гистерезис в сотых долях °C |
-| `minimum_off_remaining_ms` | Остаток минимальной паузы в миллисекундах |
-| `reason` | Причина запроса: `unconfigured`, `disabled`, `waiting_for_sample`, `sensor_error`, `stale`, `setpoint_met`, `hysteresis`, `minimum_off` или `below_setpoint` |
+| `startup_delay_s`, `minimum_off_s`, `minimum_on_s` | Пауза при запуске и минимальное время ВЫКЛ и ВКЛ в секундах |
+| `startup_delay_remaining_ms`, `minimum_off_remaining_ms`, `minimum_on_remaining_ms` | Остатки соответствующих задержек в миллисекундах. Для ВКЛ остаток сообщается, пока задержка удерживает запрос при достигнутой уставке |
+| `reason` | Причина состояния запроса из [алгоритма стенда](04-control-algorithm.md#heat-simulation). Активное ограничение обозначается `startup_delay`, `minimum_off` или `minimum_on` |
 
 Без комнатного датчика `node_id` и `setpoint_centi_c` равны `null`, а запрос выключен.
 
 `PUT /api/v1/heating` принимает `Content-Type: application/json` и тело до
-256 байт. Передаются все три поля: `enabled` (boolean),
+256 байт. Обязательны `enabled` (boolean),
 `setpoint_centi_c` (целое от 1500 до 3500) и `hysteresis_centi_c` (целое от
-0 до 100). Успешный ответ содержит снимок с применёнными настройками.
-Изменения действуют до перезапуска ESP32. [Правила регулирования](04-control-algorithm.md#heat-simulation).
+0 до 100). Все три поля задержек передаются вместе или опускаются, чтобы
+сохранить их текущие значения. Успешный ответ содержит снимок с принятыми
+настройками. [Диапазон, хранение и момент применения задержек](04-control-algorithm.md#heat-simulation).
 
 Ошибки настройки возвращаются в поле `error`. Некорректный JSON или состав
 настроек дают 400, отсутствие комнатного датчика даёт 409, превышение
 длины тела даёт 413, неподдерживаемый тип содержимого даёт 415.
+Ошибка сохранения задержек даёт 500 с кодом `settings_storage_failed`.
 [Команды для проверки](11-firmware-setup.md#heat-simulation-setup).
 
 ### API приложения и сервера

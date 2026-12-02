@@ -26,10 +26,22 @@ HEAT_REASONS = {
     "stale": "Показание комнатного датчика устарело",
     "setpoint_met": "Уставка достигнута",
     "hysteresis": "Температура в пределах гистерезиса",
+    "startup_delay": "Пауза после запуска",
     "minimum_off": "Минимальная пауза",
+    "minimum_on": "Уставка достигнута · Выключение через",
     "below_setpoint": "Температура ниже уставки",
 }
 SETTINGS_FIELDS = ("enabled", "setpoint_centi_c", "hysteresis_centi_c")
+TIMING_FIELDS = (
+    ("startup_delay_s", "Пауза после запуска"),
+    ("minimum_off_s", "Мин. время ВЫКЛ"),
+    ("minimum_on_s", "Мин. время ВКЛ"),
+)
+REMAINING_FIELDS = {
+    "startup_delay": "startup_delay_remaining_ms",
+    "minimum_off": "minimum_off_remaining_ms",
+    "minimum_on": "minimum_on_remaining_ms",
+}
 CONNECTION_ERRORS = (OSError, HTTPException, ValueError, KeyError, TypeError, AttributeError)
 
 
@@ -47,6 +59,13 @@ def temperature_input(value, lower, upper, label):
     except InvalidOperation:
         pass
     raise ValueError(f"{label}: введите число от {lower} до {upper} °C с точностью до сотых.")
+
+
+def seconds_input(value, label):
+    value = value.strip()
+    if len(value) <= 4 and value.isdecimal() and int(value) <= 3600:
+        return int(value)
+    raise ValueError(f"{label}: введите целое число от 0 до 3600 секунд.")
 
 
 class HeatingPanel(ttk.Frame):
@@ -95,9 +114,22 @@ class HeatingPanel(ttk.Frame):
         self.reset_button.grid(row=1, column=4, padx=(0, 6))
         self.off_button = ttk.Button(controls, text="Выключить автоматику", command=self.turn_off)
         self.off_button.grid(row=1, column=5)
+        timing_controls = ttk.Frame(self, style="Surface.TFrame")
+        timing_controls.grid(row=4, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        self.timing_values = {key: tk.StringVar() for key, _ in TIMING_FIELDS}
+        self.timing_entries = []
+        for column, (key, label) in enumerate(TIMING_FIELDS):
+            ttk.Label(timing_controls, text=f"{label}, с", style="Muted.Surface.TLabel").grid(
+                row=0, column=column, sticky="w", padx=(0, 14))
+            entry = ttk.Entry(timing_controls, textvariable=self.timing_values[key], width=12)
+            entry.grid(row=1, column=column, sticky="ew", padx=(0, 14))
+            entry.bind("<Return>", lambda _event: self.apply())
+            self.timing_entries.append(entry)
+        self.timing_status = ttk.Label(timing_controls, style="Muted.Surface.TLabel")
+        self.timing_status.grid(row=1, column=len(TIMING_FIELDS), sticky="w")
         self.feedback = ttk.Label(self, text=" ", style="Muted.Surface.TLabel")
-        self.feedback.grid(row=4, column=0, columnspan=2, sticky="w", pady=(6, 0))
-        for variable in (self.enabled, self.setpoint, self.hysteresis):
+        self.feedback.grid(row=5, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        for variable in (self.enabled, self.setpoint, self.hysteresis, *self.timing_values.values()):
             variable.trace_add("write", self.on_edit)
         self.update_controls()
 
@@ -114,6 +146,11 @@ class HeatingPanel(ttk.Frame):
         editable = self.current is not None and self.applied is not None and not self.saving
         for widget in (self.toggle, *self.entries):
             widget.state(["!disabled" if editable else "disabled"])
+        timings_available = self.applied is not None and all(key in self.applied for key in self.timing_values)
+        for widget in self.timing_entries:
+            widget.state(["!disabled" if editable and timings_available else "disabled"])
+        older_firmware = self.current is not None and self.applied is not None and not timings_available
+        self.timing_status.configure(text="Нужна новая прошивка" if older_firmware else "")
         for widget, active in ((self.apply_button, editable and self.dirty),
                                (self.reset_button, editable and self.dirty),
                                (self.off_button, editable and self.applied["enabled"])):
@@ -127,6 +164,8 @@ class HeatingPanel(ttk.Frame):
         self.enabled.set(settings["enabled"])
         self.setpoint.set(format_value(settings["setpoint_centi_c"], 100, 2))
         self.hysteresis.set(format_value(settings["hysteresis_centi_c"], 100, 2))
+        for key, variable in self.timing_values.items():
+            variable.set(str(settings.get(key, "")))
         self.loading_fields = False
         self.dirty = False
         if clear_feedback:
@@ -152,14 +191,20 @@ class HeatingPanel(ttk.Frame):
             self.summary.set(f"{name}  ·  Уставка {setpoint} °C  ·  Запрос {requested}{relay}")
             code = heating.get("reason", "")
             reason = HEAT_REASONS.get(code, code)
-            if code == "minimum_off" and "minimum_off_remaining_ms" in heating:
-                seconds = (heating["minimum_off_remaining_ms"] + 999) // 1000
-                reason += f" ({seconds} с)"
+            remaining = heating.get(REMAINING_FIELDS.get(code), 0)
+            if remaining > 0:
+                seconds = (remaining + 999) // 1000
+                reason += f" {seconds} с" if code == "minimum_on" else f" ({seconds} с)"
+            startup_remaining = heating.get("startup_delay_remaining_ms", 0)
+            if code != "startup_delay" and startup_remaining > 0:
+                reason += f" · Пауза после запуска ({(startup_remaining + 999) // 1000} с)"
             style = "Warning" if code in {"stale", "sensor_error"} else "Muted"
             self.reason.configure(text=reason, style=f"{style}.Surface.TLabel")
             writable = node_id and all(key in heating for key in SETTINGS_FIELDS) and heating["setpoint_centi_c"] is not None
             previous = self.applied
             self.applied = {key: heating[key] for key in SETTINGS_FIELDS} if writable else None
+            if writable and all(key in heating for key in self.timing_values):
+                self.applied.update((key, heating[key]) for key in self.timing_values)
             if self.applied is None and not self.saving:
                 note = "Эта версия прошивки поддерживает только просмотр" if node_id else "Настройка недоступна"
                 self.set_feedback(note)
@@ -179,6 +224,9 @@ class HeatingPanel(ttk.Frame):
                 "setpoint_centi_c": temperature_input(self.setpoint.get(), 15, 35, "Уставка"),
                 "hysteresis_centi_c": temperature_input(self.hysteresis.get(), 0, 1, "Гистерезис"),
             }
+            if all(key in self.applied for key in self.timing_values):
+                settings.update((key, seconds_input(self.timing_values[key].get(), label))
+                                for key, label in TIMING_FIELDS)
         except ValueError as error:
             self.set_feedback(str(error), "Error")
             return
@@ -192,7 +240,7 @@ class HeatingPanel(ttk.Frame):
 
     def turn_off(self):
         if not self.off_button.instate(["disabled"]):
-            self.submit(dict(self.applied, enabled=False))
+            self.submit({**{key: self.applied[key] for key in SETTINGS_FIELDS}, "enabled": False})
 
     def submit(self, settings):
         self.saving = True
@@ -217,7 +265,7 @@ class HeatingPanel(ttk.Frame):
         self.show_save_result(settings)
 
     def show_save_result(self, settings):
-        if self.applied == settings:
+        if self.applied is not None and all(self.applied.get(key) == value for key, value in settings.items()):
             self.restore(clear_feedback=False)
             self.set_feedback("Настройки применены", "Good")
         else:

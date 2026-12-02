@@ -24,16 +24,42 @@ constexpr bool test_first_request_after_saving()
 constexpr bool test_startup_pause()
 {
     HeatState state{};
-    state.minimum_off_until_us = heat_minimum_off_us;
+    state.startup_until_us = 15 * second;
     if (evaluate_heat(state, {}, settings, second).reason != HeatReason::waiting_for_sample) {
         return false;
     }
-    const auto during_pause = evaluate_heat(state, sample(179 * second), settings, 179 * second);
-    if (during_pause.requested || during_pause.reason != HeatReason::minimum_off ||
-        during_pause.minimum_off_remaining_ms != 1000) {
+    const auto during_pause = evaluate_heat(state, sample(14 * second), settings, 14 * second);
+    if (during_pause.requested || during_pause.reason != HeatReason::startup_delay ||
+        during_pause.startup_delay_remaining_ms != 1000 || during_pause.minimum_off_remaining_ms != 0) {
         return false;
     }
-    return evaluate_heat(state, sample(180 * second), settings, 180 * second).requested;
+    return evaluate_heat(state, sample(15 * second), settings, 15 * second).requested;
+}
+
+constexpr bool test_configurable_minimum_times()
+{
+    HeatState state{};
+    HeatSettings custom{true, 2350, 30, {0, 20, 10}};
+    if (!evaluate_heat(state, sample(second), custom, second).requested) {
+        return false;
+    }
+    const auto held = evaluate_heat(state, sample(3 * second, 2350), custom, 3 * second);
+    if (!held.requested || held.reason != HeatReason::minimum_on || held.minimum_on_remaining_ms != 8000) {
+        return false;
+    }
+    const auto stopped = evaluate_heat(state, sample(11 * second, 2350), custom, 11 * second);
+    if (stopped.requested || stopped.minimum_off_remaining_ms != 20'000) {
+        return false;
+    }
+    const auto waiting = evaluate_heat(state, sample(12 * second), custom, 12 * second);
+    if (waiting.requested || waiting.reason != HeatReason::minimum_off || waiting.minimum_off_remaining_ms != 19'000) {
+        return false;
+    }
+    // Новая длительность отсчитывается от фактического перехода в OFF.
+    custom.timings.minimum_off_s = 3;
+    const auto shortened = evaluate_heat(state, sample(13 * second), custom, 13 * second);
+    return shortened.minimum_off_remaining_ms == 1000 &&
+           evaluate_heat(state, sample(14 * second), custom, 14 * second).requested;
 }
 
 constexpr bool test_hysteresis()
@@ -73,34 +99,39 @@ constexpr bool test_stale_and_recovery()
         recovered.minimum_off_remaining_ms != 179'000) {
         return false;
     }
-    return evaluate_heat(state, sample(stopped_at + heat_minimum_off_us), settings,
-                         stopped_at + heat_minimum_off_us).requested;
+    const auto resumes_at = stopped_at + settings.timings.minimum_off_s * second;
+    return evaluate_heat(state, sample(resumes_at), settings, resumes_at).requested;
 }
 
 constexpr bool test_disable_and_sensor_error()
 {
     HeatState state{};
     const auto now = 200 * second;
-    if (!evaluate_heat(state, sample(now), settings, now).requested) {
+    HeatSettings custom = settings;
+    custom.timings.minimum_on_s = 3600;
+    if (!evaluate_heat(state, sample(now), custom, now).requested) {
         return false;
     }
-    const auto disabled = evaluate_heat(state, sample(now + second), {false, 2350, 30}, now + second);
-    const auto reenabled = evaluate_heat(state, sample(now + 2 * second), settings, now + 2 * second);
+    HeatSettings disabled_settings = custom;
+    disabled_settings.enabled = false;
+    const auto disabled = evaluate_heat(state, sample(now + second), disabled_settings, now + second);
+    const auto reenabled = evaluate_heat(state, sample(now + 2 * second), custom, now + 2 * second);
     if (disabled.requested || disabled.reason != HeatReason::disabled || reenabled.requested ||
         reenabled.reason != HeatReason::minimum_off || reenabled.minimum_off_remaining_ms != 179'000) {
         return false;
     }
     const auto later = now + 190 * second;
-    if (!evaluate_heat(state, sample(later), settings, later).requested) {
+    if (!evaluate_heat(state, sample(later), custom, later).requested) {
         return false;
     }
-    const auto error = evaluate_heat(state, sample(later, 2300, false), settings, later);
+    const auto error = evaluate_heat(state, sample(later, 2300, false), custom, later);
     return !error.requested && error.reason == HeatReason::sensor_error &&
            error.minimum_off_remaining_ms == 180'000;
 }
 
 static_assert(test_first_request_after_saving());
 static_assert(test_startup_pause());
+static_assert(test_configurable_minimum_times());
 static_assert(test_hysteresis());
 static_assert(test_stale_and_recovery());
 static_assert(test_disable_and_sensor_error());

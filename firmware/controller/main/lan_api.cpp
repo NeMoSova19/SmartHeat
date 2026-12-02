@@ -97,7 +97,12 @@ bool fill_heating(cJSON *heating, const HeatSnapshot &snapshot)
            cJSON_AddBoolToObject(heating, "enabled", settings.enabled) &&
            cJSON_AddBoolToObject(heating, "relay_commanded", snapshot.relay_commanded) &&
            cJSON_AddNumberToObject(heating, "hysteresis_centi_c", settings.hysteresis_centi_c) &&
+           cJSON_AddNumberToObject(heating, "startup_delay_s", settings.timings.startup_delay_s) &&
+           cJSON_AddNumberToObject(heating, "minimum_off_s", settings.timings.minimum_off_s) &&
+           cJSON_AddNumberToObject(heating, "minimum_on_s", settings.timings.minimum_on_s) &&
+           cJSON_AddNumberToObject(heating, "startup_delay_remaining_ms", decision.startup_delay_remaining_ms) &&
            cJSON_AddNumberToObject(heating, "minimum_off_remaining_ms", decision.minimum_off_remaining_ms) &&
+           cJSON_AddNumberToObject(heating, "minimum_on_remaining_ms", decision.minimum_on_remaining_ms) &&
            (configured ? cJSON_AddStringToObject(heating, "node_id", heat_room_node_id)
                        : cJSON_AddNullToObject(heating, "node_id")) &&
            (configured ? cJSON_AddNumberToObject(heating, "setpoint_centi_c", settings.setpoint_centi_c)
@@ -188,11 +193,15 @@ esp_err_t heating(httpd_req_t *request)
         offset += static_cast<std::size_t>(count);
     }
 
-    HeatSettings settings{};
-    if (const char *error = parse_heat_settings(body, offset, settings)) {
+    HeatSettingsUpdate update{};
+    if (const char *error = parse_heat_settings(body, offset, update)) {
         return settings_error(request, "400 Bad Request", error);
     }
-    return send_heating(request, update_heat_settings(settings));
+    HeatSnapshot snapshot{};
+    if (!update_heat_settings(update, snapshot)) {
+        return settings_error(request, "500 Internal Server Error", "settings_storage_failed");
+    }
+    return send_heating(request, snapshot);
 }
 }
 

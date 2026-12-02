@@ -8,16 +8,20 @@
 int main()
 {
     constexpr std::string_view valid = R"({"enabled":true,"setpoint_centi_c":2350,"hysteresis_centi_c":30})";
-    HeatSettings settings{};
-    if (parse_heat_settings(valid.data(), valid.size(), settings) || !settings.enabled ||
+    HeatSettingsUpdate update{};
+    const auto &settings = update.settings;
+    if (parse_heat_settings(valid.data(), valid.size(), update) || !settings.enabled || update.includes_timings ||
         settings.setpoint_centi_c != 2350 || settings.hysteresis_centi_c != 30) {
         std::fputs("Valid settings did not round-trip\n", stderr);
         return 1;
     }
     constexpr std::string_view boundary =
-        R"({"hysteresis_centi_c":100,"setpoint_centi_c":1500,"enabled":false}   )";
-    if (parse_heat_settings(boundary.data(), boundary.size(), settings) || settings.enabled ||
-        settings.setpoint_centi_c != 1500 || settings.hysteresis_centi_c != 100) {
+        R"({"hysteresis_centi_c":100,"setpoint_centi_c":1500,"enabled":false,)"
+        R"("startup_delay_s":42,"minimum_off_s":3600,"minimum_on_s":0}   )";
+    if (parse_heat_settings(boundary.data(), boundary.size(), update) || settings.enabled || !update.includes_timings ||
+        settings.setpoint_centi_c != 1500 || settings.hysteresis_centi_c != 100 ||
+        settings.timings.startup_delay_s != 42 || settings.timings.minimum_off_s != 3600 ||
+        settings.timings.minimum_on_s != 0) {
         std::fputs("Boundary settings did not round-trip\n", stderr);
         return 1;
     }
@@ -44,11 +48,19 @@ int main()
         {R"({"enabled":true,"setpoint_centi_c":3501,"hysteresis_centi_c":0})", "invalid_settings"},
         {R"({"enabled":true,"setpoint_centi_c":2350,"hysteresis_centi_c":-1})", "invalid_settings"},
         {R"({"enabled":true,"setpoint_centi_c":2350,"hysteresis_centi_c":101})", "invalid_settings"},
+        {R"({"enabled":true,"setpoint_centi_c":2350,"hysteresis_centi_c":30,"startup_delay_s":20})", "invalid_settings"},
+        {R"({"enabled":true,"setpoint_centi_c":2350,"hysteresis_centi_c":30,)"
+         R"("startup_delay_s":0,"minimum_off_s":3601,"minimum_on_s":0})", "invalid_settings"},
+        {R"({"enabled":true,"setpoint_centi_c":2350,"hysteresis_centi_c":30,)"
+         R"("startup_delay_s":-1,"minimum_off_s":0,"minimum_on_s":0})", "invalid_settings"},
+        {R"({"enabled":true,"setpoint_centi_c":2350,"hysteresis_centi_c":30,)"
+         R"("startup_delay_s":0,"minimum_off_s":0,"minimum_on_s":0.5})", "invalid_settings"},
     };
     for (const auto &test : cases) {
-        const char *error = parse_heat_settings(test.input.data(), test.input.size(), settings);
+        const char *error = parse_heat_settings(test.input.data(), test.input.size(), update);
         if (!error || std::strcmp(error, test.error) || settings.enabled ||
-            settings.setpoint_centi_c != 1500 || settings.hysteresis_centi_c != 100) {
+            settings.setpoint_centi_c != 1500 || settings.hysteresis_centi_c != 100 ||
+            !update.includes_timings || settings.timings.startup_delay_s != 42) {
             std::fprintf(stderr, "Unexpected result for input '%.*s'\n",
                          static_cast<int>(test.input.size()), test.input.data());
             return 1;

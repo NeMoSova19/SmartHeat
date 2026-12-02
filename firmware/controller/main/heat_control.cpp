@@ -6,6 +6,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "nvs.h"
 #if SMARTHEAT_RELAY_AUTO
 #include "driver/gpio.h"
 #endif
@@ -15,6 +16,8 @@
 
 namespace {
 constexpr char tag[] = "heat_control";
+constexpr char nvs_namespace[] = "heating";
+constexpr char nvs_timings_key[] = "timings_v1";
 constexpr bool automatic_relay =
 #if SMARTHEAT_RELAY_AUTO
     true;
@@ -32,6 +35,46 @@ HeatSnapshot current{
     {},
     false,
 };
+
+void load_timings()
+{
+    nvs_handle_t storage{};
+    auto result = nvs_open(nvs_namespace, NVS_READONLY, &storage);
+    HeatTimings timings{};
+    std::size_t size = sizeof(timings);
+    if (result == ESP_OK) {
+        result = nvs_get_blob(storage, nvs_timings_key, &timings, &size);
+        nvs_close(storage);
+    }
+    if (result == ESP_OK && size == sizeof(timings) && valid_heat_delay(timings.startup_delay_s) &&
+        valid_heat_delay(timings.minimum_off_s) && valid_heat_delay(timings.minimum_on_s)) {
+        current.settings.timings = timings;
+    } else if (result != ESP_ERR_NVS_NOT_FOUND) {
+        ESP_LOGW(tag, "Using default timings: invalid or unreadable NVS record (%s)", esp_err_to_name(result));
+    }
+}
+
+bool save_timings(const HeatTimings &timings)
+{
+    const auto &previous = current.settings.timings;
+    if (timings.startup_delay_s == previous.startup_delay_s && timings.minimum_off_s == previous.minimum_off_s &&
+        timings.minimum_on_s == previous.minimum_on_s) {
+        return true;
+    }
+    nvs_handle_t storage{};
+    auto result = nvs_open(nvs_namespace, NVS_READWRITE, &storage);
+    if (result == ESP_OK) {
+        result = nvs_set_blob(storage, nvs_timings_key, &timings, sizeof(timings));
+        if (result == ESP_OK) {
+            result = nvs_commit(storage);
+        }
+        nvs_close(storage);
+    }
+    if (result != ESP_OK) {
+        ESP_LOGE(tag, "Could not save timings: %s", esp_err_to_name(result));
+    }
+    return result == ESP_OK;
+}
 
 // Вызывается под мьютексом, чтобы команда реле и снимок API менялись вместе.
 void refresh_control()
@@ -77,7 +120,9 @@ const char *heat_reason_name(HeatReason reason)
         case HeatReason::stale: return "stale";
         case HeatReason::setpoint_met: return "setpoint_met";
         case HeatReason::hysteresis: return "hysteresis";
+        case HeatReason::startup_delay: return "startup_delay";
         case HeatReason::minimum_off: return "minimum_off";
+        case HeatReason::minimum_on: return "minimum_on";
         case HeatReason::below_setpoint: return "below_setpoint";
     }
     return "unconfigured";
@@ -96,14 +141,19 @@ HeatSnapshot heat_snapshot()
     return snapshot;
 }
 
-HeatSnapshot update_heat_settings(const HeatSettings &settings)
+bool update_heat_settings(const HeatSettingsUpdate &update, HeatSnapshot &snapshot)
 {
     xSemaphoreTake(control_mutex, portMAX_DELAY);
-    current.settings = settings;
-    refresh_control();
-    const auto snapshot = current;
+    const bool saved = !update.includes_timings || save_timings(update.settings.timings);
+    if (saved) {
+        const auto timings = update.includes_timings ? update.settings.timings : current.settings.timings;
+        current.settings = update.settings;
+        current.settings.timings = timings;
+        refresh_control();
+        snapshot = current;
+    }
     xSemaphoreGive(control_mutex);
-    return snapshot;
+    return saved;
 }
 
 void notify_heat_control(std::size_t index)
@@ -122,9 +172,11 @@ void start_heat_control()
     config.mode = GPIO_MODE_OUTPUT;
     config.pull_down_en = GPIO_PULLDOWN_ENABLE;
     ESP_ERROR_CHECK(gpio_config(&config));
-    // После сброса неизвестно, когда завершился предыдущий физический запрос.
-    state.minimum_off_until_us = esp_timer_get_time() + heat_minimum_off_us;
 #endif
+    load_timings();
+    if (automatic_relay) {
+        state.startup_until_us = esp_timer_get_time() + current.settings.timings.startup_delay_s * heat_second_us;
+    }
     control_mutex = xSemaphoreCreateMutexStatic(&control_mutex_storage);
     configASSERT(control_mutex);
     for (std::size_t i = 1; i < std::size(satellite_ids); ++i) {

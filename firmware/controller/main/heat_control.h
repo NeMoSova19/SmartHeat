@@ -10,30 +10,49 @@ enum class HeatReason {
     stale,
     setpoint_met,
     hysteresis,
+    startup_delay,
     minimum_off,
+    minimum_on,
     below_setpoint,
+};
+
+constexpr int heat_setpoint_min_centi_c = 1500;
+constexpr int heat_setpoint_max_centi_c = 3500;
+constexpr int heat_hysteresis_max_centi_c = 100;
+constexpr int heat_delay_max_s = 3600;
+constexpr int64_t heat_second_us = 1'000'000;
+
+struct HeatTimings {
+    int32_t startup_delay_s{180};
+    int32_t minimum_off_s{180};
+    int32_t minimum_on_s{};
 };
 
 struct HeatSettings {
     bool enabled{};
     int setpoint_centi_c{};
     int hysteresis_centi_c{};
+    HeatTimings timings{};
 };
 
-constexpr int heat_setpoint_min_centi_c = 1500;
-constexpr int heat_setpoint_max_centi_c = 3500;
-constexpr int heat_hysteresis_max_centi_c = 100;
-constexpr int64_t heat_minimum_off_us = 180'000'000;
+struct HeatSettingsUpdate {
+    HeatSettings settings{};
+    bool includes_timings{};
+};
 
 struct HeatDecision {
     bool requested{};
     HeatReason reason{HeatReason::unconfigured};
+    int64_t startup_delay_remaining_ms{};
     int64_t minimum_off_remaining_ms{};
+    int64_t minimum_on_remaining_ms{};
 };
 
 struct HeatState {
     HeatDecision decision{};
-    int64_t minimum_off_until_us{};
+    int64_t startup_until_us{};
+    int64_t last_on_us{-1};
+    int64_t last_off_us{-1};
 };
 
 struct HeatSnapshot {
@@ -42,10 +61,25 @@ struct HeatSnapshot {
     bool relay_commanded{};
 };
 
+constexpr bool valid_heat_delay(int seconds)
+{
+    return seconds >= 0 && seconds <= heat_delay_max_s;
+}
+
+constexpr int64_t heat_remaining_ms(int64_t until_us, int64_t now_us)
+{
+    return until_us > now_us ? (until_us - now_us + 999) / 1000 : 0;
+}
+
 constexpr HeatDecision evaluate_heat(HeatState &state, const SatelliteReading &reading,
                                      const HeatSettings &settings, int64_t now_us)
 {
     HeatDecision next{};
+    const auto &timings = settings.timings;
+    const bool was_requested = state.decision.requested;
+    const auto on_until_us = state.last_on_us + timings.minimum_on_s * heat_second_us;
+    const auto off_until_us = state.last_off_us + timings.minimum_off_s * heat_second_us;
+    next.startup_delay_remaining_ms = heat_remaining_ms(state.startup_until_us, now_us);
     if (!settings.enabled) {
         next.reason = HeatReason::disabled;
     } else {
@@ -62,23 +96,34 @@ constexpr HeatDecision evaluate_heat(HeatState &state, const SatelliteReading &r
             case ReadingStatus::fresh:
                 if (reading.temperature_centi_c >= settings.setpoint_centi_c) {
                     next.reason = HeatReason::setpoint_met;
-                } else if (!state.decision.requested &&
+                    if (was_requested && now_us < on_until_us) {
+                        next.requested = true;
+                        next.reason = HeatReason::minimum_on;
+                        next.minimum_on_remaining_ms = heat_remaining_ms(on_until_us, now_us);
+                    }
+                } else if (!was_requested &&
                            reading.temperature_centi_c > settings.setpoint_centi_c - settings.hysteresis_centi_c) {
                     next.reason = HeatReason::hysteresis;
-                } else if (now_us < state.minimum_off_until_us) {
+                } else if (next.startup_delay_remaining_ms > 0) {
+                    next.reason = HeatReason::startup_delay;
+                } else if (!was_requested && state.last_off_us >= 0 && now_us < off_until_us) {
                     next.reason = HeatReason::minimum_off;
                 } else {
-                    next = {true, HeatReason::below_setpoint};
+                    next.requested = true;
+                    next.reason = HeatReason::below_setpoint;
                 }
                 break;
         }
     }
-    if (state.decision.requested && !next.requested) {
-        state.minimum_off_until_us = now_us + heat_minimum_off_us;
+    if (next.requested != was_requested) {
+        if (next.requested) {
+            state.last_on_us = now_us;
+        } else {
+            state.last_off_us = now_us;
+        }
     }
-    const auto remaining_us = state.minimum_off_until_us - now_us;
-    if (!next.requested && remaining_us > 0) {
-        next.minimum_off_remaining_ms = (remaining_us + 999) / 1000;
+    if (!next.requested && state.last_off_us >= 0) {
+        next.minimum_off_remaining_ms = heat_remaining_ms(state.last_off_us + timings.minimum_off_s * heat_second_us, now_us);
     }
     state.decision = next;
     return next;
@@ -87,6 +132,6 @@ constexpr HeatDecision evaluate_heat(HeatState &state, const SatelliteReading &r
 const char *heat_reason_name(HeatReason reason);
 const char *heat_mode_name();
 HeatSnapshot heat_snapshot();
-HeatSnapshot update_heat_settings(const HeatSettings &settings);
+bool update_heat_settings(const HeatSettingsUpdate &update, HeatSnapshot &snapshot);
 void start_heat_control();
 void notify_heat_control(std::size_t index);
