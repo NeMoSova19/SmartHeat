@@ -2,6 +2,7 @@
 
 import argparse
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from http.client import HTTPException
 from ipaddress import IPv4Address
 import os
@@ -11,10 +12,10 @@ import sqlite3
 from threading import Thread
 import time
 import tkinter as tk
-from tkinter import ttk
+from tkinter import messagebox, ttk
 
-from telemetry import STATUSES, fetch_telemetry
-from temperature_history import TemperatureChart, TemperatureHistory
+from monitor_theme import ERROR, MUTED, SURFACE, WARNING, configure_theme
+from telemetry import ControllerError, STATUSES, fetch_telemetry, save_heating
 
 
 HEAT_REASONS = {
@@ -28,153 +29,356 @@ HEAT_REASONS = {
     "minimum_off": "Минимальная пауза",
     "below_setpoint": "Температура ниже уставки",
 }
-
-
-def format_heating(heating):
-    if heating is None:
-        return "Нет данных о запросе"
-    requested = "ВКЛ" if heating["requested"] else "ВЫКЛ"
-    setpoint = format_value(heating["setpoint_centi_c"], 100, 2)
-    reason = HEAT_REASONS.get(heating["reason"], heating["reason"])
-    if heating["reason"] == "minimum_off" and "minimum_off_remaining_ms" in heating:
-        seconds = (heating["minimum_off_remaining_ms"] + 999) // 1000
-        reason = f"{reason} ({seconds} с)"
-    if heating.get("mode") == "relay_auto":
-        relay = "ВКЛ" if heating["relay_commanded"] else "ВЫКЛ"
-        mode = f"Команда реле {relay}"
-    else:
-        mode = "Симуляция"
-    return f"Уставка {setpoint} °C  ·  Запрос {requested}  ·  {mode}\n{reason}"
+SETTINGS_FIELDS = ("enabled", "setpoint_centi_c", "hysteresis_centi_c")
+CONNECTION_ERRORS = (OSError, HTTPException, ValueError, KeyError, TypeError, AttributeError)
 
 
 def format_value(value, scale, decimals):
-    if value is None:
-        return "—"
-    return f"{value / scale:.{decimals}f}".replace(".", ",")
+    return "—" if value is None else f"{value / scale:.{decimals}f}".replace(".", ",")
+
+
+def temperature_input(value, lower, upper, label):
+    try:
+        number = Decimal(value.strip().replace(",", "."))
+        if number.is_finite() and lower <= number <= upper:
+            rounded = number.quantize(Decimal("0.01"))
+            if number == rounded:
+                return int(rounded * 100)
+    except InvalidOperation:
+        pass
+    raise ValueError(f"{label}: введите число от {lower} до {upper} °C с точностью до сотых.")
+
+
+class HeatingPanel(ttk.Frame):
+    def __init__(self, parent, names, on_save):
+        super().__init__(parent, style="Surface.TFrame", padding=(14, 10))
+        self.names = names
+        self.on_save = on_save
+        self.current = None
+        self.applied = None
+        self.dirty = False
+        self.loading_fields = False
+        self.saving = False
+        self.awaiting_confirmation = None
+        self.columnconfigure(1, weight=1)
+
+        ttk.Label(self, text="Отопление", style="Heading.TLabel", background=SURFACE).grid(
+            row=0, column=0, sticky="w")
+        self.mode = tk.StringVar()
+        ttk.Label(self, textvariable=self.mode, style="Muted.Surface.TLabel").grid(
+            row=0, column=1, sticky="e")
+        self.summary = tk.StringVar(value="Ожидание данных")
+        ttk.Label(self, textvariable=self.summary, style="Surface.TLabel").grid(
+            row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        self.reason = ttk.Label(self, style="Muted.Surface.TLabel")
+        self.reason.grid(row=2, column=0, columnspan=2, sticky="w", pady=(0, 8))
+
+        controls = ttk.Frame(self, style="Surface.TFrame")
+        controls.grid(row=3, column=0, columnspan=2, sticky="ew")
+        self.enabled = tk.BooleanVar()
+        self.setpoint = tk.StringVar()
+        self.hysteresis = tk.StringVar()
+        self.toggle = ttk.Checkbutton(controls, text="Автоматика", variable=self.enabled,
+                                      style="Surface.TCheckbutton")
+        self.toggle.grid(row=0, column=0, rowspan=2, sticky="w", padx=(0, 16))
+        self.entries = []
+        for column, (label, variable) in enumerate(
+                (("Уставка, °C", self.setpoint), ("Гистерезис, °C", self.hysteresis)), start=1):
+            ttk.Label(controls, text=label, style="Muted.Surface.TLabel").grid(row=0, column=column, sticky="w")
+            entry = ttk.Entry(controls, textvariable=variable, width=12)
+            entry.grid(row=1, column=column, sticky="ew", padx=(0, 10))
+            entry.bind("<Return>", lambda _event: self.apply())
+            self.entries.append(entry)
+        self.apply_button = ttk.Button(controls, text="Применить", style="Accent.TButton", command=self.apply)
+        self.apply_button.grid(row=1, column=3, padx=(0, 6))
+        self.reset_button = ttk.Button(controls, text="Сбросить правки", command=self.restore)
+        self.reset_button.grid(row=1, column=4, padx=(0, 6))
+        self.off_button = ttk.Button(controls, text="Выключить автоматику", command=self.turn_off)
+        self.off_button.grid(row=1, column=5)
+        self.feedback = ttk.Label(self, text=" ", style="Muted.Surface.TLabel")
+        self.feedback.grid(row=4, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        for variable in (self.enabled, self.setpoint, self.hysteresis):
+            variable.trace_add("write", self.on_edit)
+        self.update_controls()
+
+    def on_edit(self, *_):
+        if not self.loading_fields:
+            self.dirty = True
+            self.set_feedback("Есть неприменённые изменения")
+            self.update_controls()
+
+    def set_feedback(self, text, style="Muted"):
+        self.feedback.configure(text=text or " ", style=f"{style}.Surface.TLabel")
+
+    def update_controls(self):
+        editable = self.current is not None and self.applied is not None and not self.saving
+        for widget in (self.toggle, *self.entries):
+            widget.state(["!disabled" if editable else "disabled"])
+        for widget, active in ((self.apply_button, editable and self.dirty),
+                               (self.reset_button, editable and self.dirty),
+                               (self.off_button, editable and self.applied["enabled"])):
+            widget.state(["!disabled" if active else "disabled"])
+
+    def restore(self, clear_feedback=True):
+        settings = self.applied
+        if settings is None:
+            return
+        self.loading_fields = True
+        self.enabled.set(settings["enabled"])
+        self.setpoint.set(format_value(settings["setpoint_centi_c"], 100, 2))
+        self.hysteresis.set(format_value(settings["hysteresis_centi_c"], 100, 2))
+        self.loading_fields = False
+        self.dirty = False
+        if clear_feedback:
+            self.set_feedback("")
+        self.update_controls()
+
+    def update_heating(self, heating):
+        self.current = heating
+        if heating is None:
+            self.mode.set("")
+            self.summary.set("Нет актуальных данных об отоплении")
+            self.reason.configure(text="")
+        else:
+            automatic = heating.get("mode") == "relay_auto"
+            self.mode.set("Стенд с реле" if automatic else "Симуляция")
+            node_id = heating.get("node_id")
+            name = self.names.get(node_id, node_id) if node_id else "Датчик не назначен"
+            requested = "ВКЛ" if heating.get("requested") else "ВЫКЛ"
+            relay = ""
+            if automatic:
+                relay = "  ·  Команда реле " + ("ВКЛ" if heating.get("relay_commanded") else "ВЫКЛ")
+            setpoint = format_value(heating.get("setpoint_centi_c"), 100, 2)
+            self.summary.set(f"{name}  ·  Уставка {setpoint} °C  ·  Запрос {requested}{relay}")
+            code = heating.get("reason", "")
+            reason = HEAT_REASONS.get(code, code)
+            if code == "minimum_off" and "minimum_off_remaining_ms" in heating:
+                seconds = (heating["minimum_off_remaining_ms"] + 999) // 1000
+                reason += f" ({seconds} с)"
+            style = "Warning" if code in {"stale", "sensor_error"} else "Muted"
+            self.reason.configure(text=reason, style=f"{style}.Surface.TLabel")
+            writable = node_id and all(key in heating for key in SETTINGS_FIELDS) and heating["setpoint_centi_c"] is not None
+            previous = self.applied
+            self.applied = {key: heating[key] for key in SETTINGS_FIELDS} if writable else None
+            if self.applied is None and not self.saving:
+                note = "Эта версия прошивки поддерживает только просмотр" if node_id else "Настройка недоступна"
+                self.set_feedback(note)
+            elif self.applied != previous and not self.dirty and not self.saving:
+                self.restore(clear_feedback=previous is None)
+            if self.awaiting_confirmation is not None:
+                settings, self.awaiting_confirmation = self.awaiting_confirmation, None
+                self.show_save_result(settings)
+        self.update_controls()
+
+    def apply(self):
+        if self.apply_button.instate(["disabled"]):
+            return
+        try:
+            settings = {
+                "enabled": self.enabled.get(),
+                "setpoint_centi_c": temperature_input(self.setpoint.get(), 15, 35, "Уставка"),
+                "hysteresis_centi_c": temperature_input(self.hysteresis.get(), 0, 1, "Гистерезис"),
+            }
+        except ValueError as error:
+            self.set_feedback(str(error), "Error")
+            return
+        if self.current.get("mode") == "relay_auto" and settings["enabled"] and not self.applied["enabled"]:
+            if not messagebox.askyesno("Включить автоматику", "Контроллер сможет включить реле стенда.",
+                                      parent=self.winfo_toplevel()):
+                return
+            if self.current is None or self.current.get("mode") != "relay_auto":
+                return
+        self.submit(settings)
+
+    def turn_off(self):
+        if not self.off_button.instate(["disabled"]):
+            self.submit(dict(self.applied, enabled=False))
+
+    def submit(self, settings):
+        self.saving = True
+        self.set_feedback("Применение настроек…")
+        self.update_controls()
+        self.on_save(settings)
+
+    def finish_save(self, settings, heating, error):
+        self.saving = False
+        if error is not None:
+            if isinstance(error, ControllerError):
+                self.set_feedback(f"Контроллер отклонил настройки ({error})", "Error")
+                self.update_controls()
+            else:
+                self.awaiting_confirmation = settings
+                self.update_heating(None)
+                self.set_feedback("Ответ потерян. Проверяем состояние контроллера…", "Warning")
+            return
+        self.dirty = False
+        self.update_heating(heating)
+        self.restore(clear_feedback=False)
+        self.show_save_result(settings)
+
+    def show_save_result(self, settings):
+        if self.applied == settings:
+            self.restore(clear_feedback=False)
+            self.set_feedback("Настройки применены", "Good")
+        else:
+            self.set_feedback("Настройки отличаются от отправленных", "Warning")
+
+
+class Monitor:
+    def __init__(self, window, controller, names, history, chart_type):
+        self.window = window
+        self.controller = controller
+        self.names = names
+        self.responses = SimpleQueue()
+        self.pending = None
+        self.in_flight = False
+        self.next_poll = 0
+        self.names_rows = dict(names)
+
+        window.title("SmartHeat · Монитор датчиков")
+        window.geometry("1030x740")
+        window.minsize(790, 670)
+        configure_theme(window)
+        panel = ttk.Frame(window, padding=(18, 13))
+        panel.pack(fill="both", expand=True)
+        panel.columnconfigure(0, weight=1)
+        panel.rowconfigure(3, weight=1)
+
+        header = ttk.Frame(panel)
+        header.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+        header.columnconfigure(0, weight=1)
+        ttk.Label(header, text="SmartHeat", style="Title.TLabel").grid(row=0, column=0, sticky="w")
+        self.connection = ttk.Label(header, text=f"{controller} · Подключение…", style="Muted.TLabel")
+        self.connection.grid(row=0, column=1, sticky="e")
+
+        sensors = ttk.Frame(panel, style="Surface.TFrame", padding=(12, 7))
+        sensors.grid(row=1, column=0, sticky="ew", pady=(0, 10))
+        sensors.columnconfigure(0, weight=1)
+        ttk.Label(sensors, text="Спутники", style="Heading.TLabel", background=SURFACE).grid(
+            row=0, column=0, sticky="w", pady=(0, 4))
+        self.table = ttk.Treeview(sensors, columns=("name", "temperature", "humidity", "age", "status"),
+                                  show="headings", height=2, selectmode="browse")
+        for key, label, width, anchor in (
+            ("name", "Название", 170, "w"), ("temperature", "Темп., °C", 89, "center"),
+            ("humidity", "Влажн., %", 92, "center"), ("age", "Возраст, с", 90, "center"),
+            ("status", "Состояние", 133, "w"),
+        ):
+            self.table.heading(key, text=label, anchor=anchor)
+            self.table.column(key, width=width, minwidth=width, anchor=anchor, stretch=key == "name")
+        for status, color in (("stale", WARNING), ("sensor_error", ERROR), ("waiting", MUTED), ("offline", MUTED)):
+            self.table.tag_configure(status, foreground=color)
+        self.table.grid(row=1, column=0, sticky="ew")
+        scrollbar = ttk.Scrollbar(sensors, orient="vertical", command=self.table.yview)
+        scrollbar.grid(row=1, column=1, sticky="ns")
+        self.table.configure(yscrollcommand=scrollbar.set)
+        self.sensor_id = ttk.Label(sensors, style="Muted.Surface.TLabel")
+        self.sensor_id.grid(row=0, column=0, sticky="e", padx=(0, 4))
+        self.table.bind("<<TreeviewSelect>>", self.show_sensor_id)
+
+        self.heating = HeatingPanel(panel, names, self.queue_save)
+        self.heating.grid(row=2, column=0, sticky="ew", pady=(0, 10))
+        self.chart = chart_type(panel, history, names)
+        self.chart.grid(row=3, column=0, sticky="nsew")
+        self.update_rows(None, waiting=True)
+        self.tick()
+
+    def show_sensor_id(self, _event=None):
+        selected = self.table.selection()
+        self.sensor_id.configure(text=f"ID {selected[0]}" if selected else "")
+
+    def update_rows(self, sensors, waiting=False):
+        if sensors is not None:
+            self.names_rows = {s["node_id"].upper(): self.names.get(s["node_id"].upper(), s["node_id"])
+                               for s in sensors}
+        rows = {}
+        for sensor in sensors or ():
+            node_id = sensor["node_id"].upper()
+            status = sensor["status"]
+            rows[node_id] = ((self.names_rows[node_id], format_value(sensor["temperature_centi_c"], 100, 2),
+                              format_value(sensor["humidity_centi_pct"], 100, 2),
+                              format_value(sensor["age_ms"], 1000, 1), STATUSES.get(status, status)), status)
+        if sensors is None:
+            label = STATUSES["waiting"] if waiting else "нет связи"
+            rows = {node_id: ((name, "—", "—", "—", label), "waiting" if waiting else "offline")
+                    for node_id, name in self.names_rows.items()}
+        for node_id in self.table.get_children():
+            if node_id not in rows:
+                self.table.delete(node_id)
+        for node_id, (values, tag) in rows.items():
+            if self.table.exists(node_id):
+                self.table.item(node_id, values=values, tags=(tag,))
+            else:
+                self.table.insert("", "end", iid=node_id, values=values, tags=(tag,))
+        self.show_sensor_id()
+
+    def queue_save(self, settings):
+        self.pending = settings
+
+    def network(self, settings):
+        try:
+            data = fetch_telemetry(self.controller) if settings is None else save_heating(self.controller, settings)
+            if not isinstance(data, dict):
+                raise ValueError("unexpected API response")
+            if settings is None:
+                sensors = data["satellites"]
+                if not isinstance(sensors, list) or any(
+                        not isinstance(s.get("node_id"), str) or
+                        not {"status", "temperature_centi_c", "humidity_centi_pct", "age_ms", "sequence"} <= s.keys()
+                        for s in sensors):
+                    raise ValueError("unexpected satellite response")
+            self.responses.put((settings, data, None, time.time_ns() // 1_000_000))
+        except CONNECTION_ERRORS as error:
+            self.responses.put((settings, None, error, time.time_ns() // 1_000_000))
+
+    def tick(self):
+        try:
+            settings, data, error, observed_ms = self.responses.get_nowait()
+        except Empty:
+            pass
+        else:
+            self.in_flight = False
+            self.next_poll = time.monotonic() + (1 if settings is None else 0)
+            if settings is not None:
+                self.heating.finish_save(settings, data, error)
+            else:
+                self.update_snapshot(data, observed_ms)
+
+        if not self.in_flight and (self.pending is not None or time.monotonic() >= self.next_poll):
+            settings, self.pending = self.pending, None
+            self.in_flight = True
+            Thread(target=self.network, args=(settings,), daemon=True).start()
+        self.window.after(80, self.tick)
+
+    def update_snapshot(self, data, observed_ms):
+        if data is None:
+            self.connection.configure(text=f"{self.controller} · Нет связи", style="Warning.TLabel")
+        else:
+            stamp = datetime.fromtimestamp(observed_ms / 1000).strftime("%H:%M:%S")
+            status = f"Обновлено в {stamp}" if data["satellites"] else "Нет зарегистрированных спутников"
+            self.connection.configure(text=f"{self.controller} · {status}", style="Good.TLabel")
+        self.update_rows(data["satellites"] if data is not None else None)
+        self.heating.update_heating(data.get("heating") if data is not None else None)
+        self.chart.update_history(data["satellites"] if data is not None else (), observed_ms)
 
 
 def show_monitor(controller, names):
     window = tk.Tk()
-    window.title("SmartHeat · Монитор датчиков")
-    window.minsize(680, 495)
-    window.columnconfigure(0, weight=1)
-    window.rowconfigure(0, weight=1)
-
-    panel = ttk.Frame(window, padding=(20, 16))
-    panel.grid(sticky="nsew")
-    panel.columnconfigure(0, weight=1)
-    panel.rowconfigure(3, weight=1)
-    ttk.Label(panel, text="Показания датчиков", font=("Segoe UI", 15, "bold")).grid(
-        row=0, column=0, columnspan=2, sticky="w", pady=(0, 12)
-    )
-
-    style = ttk.Style(window)
-    style.configure("Telemetry.Treeview", rowheight=30)
-    table = ttk.Treeview(
-        panel, columns=("name", "temperature", "humidity", "age", "status"),
-        show="headings", height=3, style="Telemetry.Treeview", selectmode="none",
-    )
-    for key, label, width, anchor in (
-        ("name", "Спутник", 180, "w"),
-        ("temperature", "Темп., °C", 85, "center"),
-        ("humidity", "Влажн., %", 85, "center"),
-        ("age", "Возраст, с", 82, "center"),
-        ("status", "Состояние", 128, "w"),
-    ):
-        table.heading(key, text=label, anchor=anchor)
-        table.column(key, width=width, minwidth=width, anchor=anchor, stretch=key == "name")
-    table.tag_configure("muted", foreground="#5a626c")
-    table.tag_configure("error", foreground="#a12d26")
-    table.grid(row=1, column=0, sticky="nsew")
-    scrollbar = ttk.Scrollbar(panel, orient="vertical", command=table.yview)
-    table.configure(yscrollcommand=scrollbar.set)
-    scrollbar.grid(row=1, column=1, sticky="ns")
-
-    heating_status = tk.StringVar(value="Нет данных о запросе")
-    heating_panel = ttk.LabelFrame(panel, text="Отопление", padding=(10, 5))
-    heating_panel.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(10, 0))
-    ttk.Label(heating_panel, textvariable=heating_status).grid(sticky="w")
-
+    try:
+        from temperature_history import TemperatureChart, TemperatureHistory
+    except ModuleNotFoundError as error:
+        window.withdraw()
+        messagebox.showerror("SmartHeat", f"Модуль {error.name} недоступен.\n"
+                             "Установите зависимости: python -m pip install -r tools/requirements-monitor.txt",
+                             parent=window)
+        window.destroy()
+        return
     history_path = Path(os.getenv("LOCALAPPDATA") or Path.home()) / "SmartHeat" / "temperature-history.sqlite3"
     try:
         history = TemperatureHistory(history_path)
     except (OSError, sqlite3.Error):
         history = None
-    chart = TemperatureChart(panel, history, names)
-    chart.grid(row=3, column=0, columnspan=2, sticky="nsew", pady=(10, 0))
-
-    connection_status = tk.StringVar(value=f"Подключение к {controller}…")
-    ttk.Label(panel, textvariable=connection_status).grid(
-        row=4, column=0, columnspan=2, sticky="w", pady=(10, 0)
-    )
-
-    row_status = {"sensor_error": "error", "stale": "muted", "waiting": "muted"}
-    responses = SimpleQueue()
-
-    def read_snapshot():
-        try:
-            snapshot = fetch_telemetry(controller)
-            observed_ms = time.time_ns() // 1_000_000
-            rows = {}
-            for sensor in snapshot["satellites"]:
-                node_id = sensor["node_id"].upper()
-                status = sensor["status"]
-                rows[node_id] = (
-                    (
-                        names.get(node_id, node_id),
-                        format_value(sensor["temperature_centi_c"], 100, 2),
-                        format_value(sensor["humidity_centi_pct"], 100, 2),
-                        format_value(sensor["age_ms"], 1000, 1),
-                        STATUSES[status],
-                    ),
-                    row_status.get(status, ""),
-                )
-            responses.put((rows, format_heating(snapshot.get("heating")), snapshot["satellites"], observed_ms))
-        except (OSError, HTTPException, ValueError, KeyError, TypeError, AttributeError):
-            responses.put((None, "Нет связи с контроллером", (), time.time_ns() // 1_000_000))
-
-    def update_rows(rows):
-        for node_id in table.get_children():
-            if node_id not in rows:
-                table.delete(node_id)
-        for node_id, (values, tag) in rows.items():
-            tags = (tag,) if tag else ()
-            if table.exists(node_id):
-                table.item(node_id, values=values, tags=tags)
-            else:
-                table.insert("", "end", iid=node_id, values=values, tags=tags)
-
-    def collect_snapshot():
-        try:
-            rows, heating, sensors, observed_ms = responses.get_nowait()
-        except Empty:
-            window.after(100, collect_snapshot)
-            return
-        if rows is None:
-            connection_status.set(f"Нет связи с {controller}")
-            rows = {
-                node_id: ((table.item(node_id, "values")[0], "—", "—", "—", "нет связи"), "muted")
-                for node_id in table.get_children()
-            }
-        elif rows:
-            connection_status.set(f"{controller} · Обновлено в {datetime.now():%H:%M:%S}")
-        else:
-            connection_status.set(f"{controller} · Нет зарегистрированных спутников")
-        update_rows(rows)
-        heating_status.set(heating)
-        chart.update_history(sensors, observed_ms)
-        window.after(1000, request_snapshot)
-
-    def request_snapshot():
-        Thread(target=read_snapshot, daemon=True).start()
-        window.after(100, collect_snapshot)
-
-    update_rows({
-        node_id: ((name, "—", "—", "—", STATUSES["waiting"]), "muted")
-        for node_id, name in names.items()
-    })
-    request_snapshot()
     try:
+        Monitor(window, controller, names, history, TemperatureChart)
         window.mainloop()
     finally:
         if history is not None:

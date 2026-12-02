@@ -17,16 +17,40 @@ STATUSES = {
 }
 
 
-def fetch_telemetry(controller):
-    connection = HTTPConnection(str(controller), timeout=3)
+class ControllerError(ValueError):
+    def __init__(self, status, code=None):
+        super().__init__(f"HTTP {status}" + (f" ({code})" if code else ""))
+        self.status = status
+        self.code = code
+
+
+def request_json(controller, resource, method="GET", payload=None):
+    connection = HTTPConnection(controller, timeout=3)
+    headers = {"Content-Type": "application/json"} if payload is not None else {}
     try:
-        connection.request("GET", "/api/v1/telemetry")
+        connection.request(method, f"/api/v1/{resource}",
+                           body=json.dumps(payload) if payload is not None else None,
+                           headers=headers)
         with connection.getresponse() as response:
             if response.status != 200:
-                raise ValueError(f"HTTP {response.status}")
+                code = None
+                if response.headers.get_content_type() == "application/json":
+                    try:
+                        code = json.load(response).get("error")
+                    except (ValueError, AttributeError):
+                        pass
+                raise ControllerError(response.status, code)
             return json.load(response)
     finally:
         connection.close()
+
+
+def fetch_telemetry(controller):
+    return request_json(str(controller), "telemetry")
+
+
+def save_heating(controller, settings):
+    return request_json(str(controller), "heating", "PUT", settings)
 
 
 def fetch(controller):
