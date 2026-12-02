@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <sys/time.h>
 #include <atomic>
 #include <cstring>
 #include <iterator>
@@ -401,13 +402,22 @@ bool update_regulation(const Regulation &settings)
     return saved;
 }
 
-OverrideResult update_temperature_override(int centi_c)
+OverrideResult update_temperature_override(int centi_c, int64_t expires_utc_ms)
 {
     xSemaphoreTake(control_mutex, portMAX_DELAY);
     auto next = regulation;
     const auto utc_s = current_utc_s();
+    timeval wall{};
+    if (expires_utc_ms) {
+        gettimeofday(&wall, nullptr);
+    }
+    const int64_t now_ms = int64_t{wall.tv_sec} * 1000 + wall.tv_usec / 1000;
     auto result = OverrideResult::schedule_unavailable;
-    if (!centi_c || (utc_s && next.settings.schedule)) {
+    if (expires_utc_ms && maintenance) {
+        result = OverrideResult::maintenance;
+    } else if (expires_utc_ms && (!utc_s || now_ms >= expires_utc_ms)) {
+        result = OverrideResult::expired;
+    } else if (!centi_c || (utc_s && next.settings.schedule)) {
         next.override_centi_c = centi_c;
         next.override_until_utc_s = centi_c ? schedule_period(next.settings, utc_s).next_utc_s : 0;
         if (save_regulation(next)) {
@@ -465,6 +475,27 @@ HeatSettingsResult update_heat_settings(const HeatSettingsUpdate &update)
         notify_heat_control();
     }
     return saved ? HeatSettingsResult::saved : HeatSettingsResult::storage_failed;
+}
+
+const char *set_remote_control_enabled(bool enabled, int64_t expires_utc_ms)
+{
+    xSemaphoreTake(control_mutex, portMAX_DELAY);
+    timeval wall{};
+    gettimeofday(&wall, nullptr);
+    const int64_t now_ms = int64_t{wall.tv_sec} * 1000 + wall.tv_usec / 1000;
+    const char *result = "applied";
+    if (!current_utc_s() || now_ms >= expires_utc_ms) {
+        result = "expired";
+    } else if (maintenance && enabled) {
+        result = "maintenance";
+    } else if (enabled && room_count == 0) {
+        result = "invalid_settings";
+    } else {
+        current.settings.enabled = enabled;
+        refresh_control();
+    }
+    xSemaphoreGive(control_mutex);
+    return result;
 }
 
 void notify_heat_control()

@@ -208,6 +208,7 @@ const char *heat_reason_name(HeatReason reason);
 const char *heat_mode_name(HeatMode mode);
 HeatSnapshot heat_snapshot();
 HeatSettingsResult update_heat_settings(const HeatSettingsUpdate &update);
+const char *set_remote_control_enabled(bool enabled, int64_t expires_utc_ms);
 void init_heat_output();
 void start_heat_control(bool maintenance = false);
 void notify_heat_control();

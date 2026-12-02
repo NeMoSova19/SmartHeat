@@ -4,6 +4,8 @@
 
 inline constexpr uint8_t wifi_ssid[] = {@WIFI_SSID@};
 inline constexpr uint8_t wifi_password[] = {@WIFI_PASSWORD@};
+inline constexpr uint8_t remote_url[] = {@REMOTE_URL@};
+inline constexpr uint8_t remote_key[] = {@REMOTE_KEY@};
 inline constexpr const char *satellite_ids[] = {""@SATELLITE_IDS@};
 inline constexpr char heat_room_node_id[] = "@HEAT_ROOM_NODE_ID@";
 inline constexpr int heat_setpoint_centi_c = @HEAT_SETPOINT_CENTI_C@;

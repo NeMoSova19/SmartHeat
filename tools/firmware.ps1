@@ -6,7 +6,11 @@ param(
     [ValidateSet('build', 'configure', 'menuconfig', 'flash', 'monitor', 'openocd', 'gdb')]
     [string]$Action = 'build',
 
-    [string]$Port
+    [string]$Port,
+
+    [string]$ConfigPath,
+
+    [string]$BuildDirectory
 )
 
 $ErrorActionPreference = 'Stop'
@@ -31,9 +35,11 @@ function Invoke-Checked {
 
 $source = Join-Path $sourceRoot "firmware\$Board"
 if ($Board -eq 'controller') {
-    $build = Join-Path $localRoot 'esp-build'
+    $build = if ($BuildDirectory) { [IO.Path]::GetFullPath($BuildDirectory) } else { Join-Path $localRoot 'esp-build' }
+    $controllerConfig = if ($ConfigPath) { (Resolve-Path -LiteralPath $ConfigPath).Path } else { Join-Path $localRoot 'controller.local.json' }
     $idf = 'C:\Espressif\frameworks\esp-idf-v5.5.4'
     $env:IDF_TOOLS_PATH = 'C:\Espressif'
+    $env:PYTHONUTF8 = '1'
 
     if ($Action -in @('flash', 'monitor') -and $Port -notmatch '^COM[1-9][0-9]*$') {
         throw 'Specify the serial port with -Port COMn.'
@@ -46,7 +52,7 @@ if ($Board -eq 'controller') {
         Invoke-Checked cmake @('-G', 'Ninja', '-S', $source, '-B', $build,
             '-DESP_PLATFORM=1', '-DPYTHON_DEPS_CHECKED=1', "-DPYTHON=$python",
             "-DSDKCONFIG=$build/sdkconfig.ota",
-            "-DSMARTHEAT_LOCAL_CONFIG=$localRoot/controller.local.json",
+            "-DSMARTHEAT_LOCAL_CONFIG=$controllerConfig",
             "-DSMARTHEAT_OTA_DIR=$localRoot/ota")
     }
     switch ($Action) {

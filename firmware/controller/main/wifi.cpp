@@ -9,6 +9,7 @@
 #include "local_config.h"
 #include "network_time.h"
 #include "ota.h"
+#include "remote_access.h"
 
 bool start_lan_api(esp_netif_t *netif);
 
@@ -38,7 +39,7 @@ void on_event(void *, esp_event_base_t base, int32_t id, void *data)
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         const auto &event = *static_cast<ip_event_got_ip_t *>(data);
         ESP_LOGI(tag, "Connected, IP " IPSTR, IP2STR(&event.ip_info.ip));
-        const bool lan_ready = start_lan_api(event.esp_netif);
+        const bool lan_ready = remote_access_enabled() || start_lan_api(event.esp_netif);
         const bool ota_ready = start_ota_server(event.esp_netif);
         network_ready = lan_ready && ota_ready;
         start_network_time();
@@ -79,4 +80,5 @@ void start_wifi()
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &config));
     ESP_ERROR_CHECK(esp_wifi_start());
+    start_remote_access();
 }

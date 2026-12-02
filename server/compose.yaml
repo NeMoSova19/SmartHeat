@@ -1,0 +1,23 @@
+services:
+  smartheat:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5416:8000"
+    environment:
+      SMARTHEAT_DB: /data/smartheat.sqlite3
+      SMARTHEAT_OIDC_ISSUER: ${SMARTHEAT_OIDC_ISSUER:?set HTTPS issuer}
+      SMARTHEAT_OIDC_AUDIENCE: smartheat-api
+      SMARTHEAT_OIDC_CLIENTS: smartheat-desktop
+    volumes:
+      - smartheat-data:/data
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).close()"]
+      start_period: 5s
+      interval: 20s
+      timeout: 4s
+      retries: 3
+volumes:
+  smartheat-data:

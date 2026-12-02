@@ -1,4 +1,4 @@
-set(controller_sources "main.cpp" "satellites.cpp" "wifi.cpp" "lan_api.cpp" "heat_control.cpp" "heat_settings_json.cpp" "history.cpp" "network_time.cpp" "ota.cpp")
+set(controller_sources "main.cpp" "satellites.cpp" "wifi.cpp" "lan_api.cpp" "heat_control.cpp" "heat_settings_json.cpp" "history.cpp" "network_time.cpp" "ota.cpp" "remote_access.cpp")
 idf_component_register(SRCS ${controller_sources}
     PRIV_INCLUDE_DIRS "../../common" "${CMAKE_CURRENT_BINARY_DIR}"
     PRIV_REQUIRES app_update bt esp_driver_gpio esp_event esp_http_server esp_https_server esp_netif esp_timer esp_wifi json lwip mbedtls nvs_flash esp_hw_support spi_flash)
@@ -29,7 +29,7 @@ endif()
 
 # Кодируем каждый байт, чтобы кавычки и обратные косые черты в настройках
 # сохранялись без передачи секретов через параметры компилятора.
-function(wifi_bytes field limit out)
+function(local_bytes field limit out)
     string(JSON value ERROR_VARIABLE json_error GET "${local_config}" "${field}")
     if(json_error)
         set(value "")
@@ -43,8 +43,19 @@ function(wifi_bytes field limit out)
     set(${out} "${bytes}0" PARENT_SCOPE)
 endfunction()
 
-wifi_bytes(wifi_ssid 32 WIFI_SSID)
-wifi_bytes(wifi_password 64 WIFI_PASSWORD)
+local_bytes(wifi_ssid 32 WIFI_SSID)
+local_bytes(wifi_password 64 WIFI_PASSWORD)
+local_bytes(remote_url 256 REMOTE_URL)
+local_bytes(remote_key 128 REMOTE_KEY)
+string(JSON remote_url ERROR_VARIABLE remote_url_error GET "${local_config}" remote_url)
+string(JSON remote_key ERROR_VARIABLE remote_key_error GET "${local_config}" remote_key)
+if(NOT remote_url_error OR NOT remote_key_error)
+    string(LENGTH "${remote_key}" remote_key_length)
+    if(remote_url_error OR remote_key_error OR NOT remote_url MATCHES "^wss://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._-]+)*/ws/device$"
+       OR NOT remote_key MATCHES "^[A-Za-z0-9_-]+$" OR remote_key_length LESS 43)
+        message(FATAL_ERROR "SmartHeat: требуется WSS-адрес /ws/device и отдельный ключ контроллера")
+    endif()
+endif()
 set(SATELLITE_IDS "")
 set(paired_ids "")
 string(JSON id_count ERROR_VARIABLE ids_error LENGTH "${local_config}" satellite_ids)

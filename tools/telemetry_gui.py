@@ -1,4 +1,4 @@
-"""Оконный монитор локальной телеметрии SmartHeat."""
+"""Оконный монитор SmartHeat."""
 
 import argparse
 from datetime import datetime
@@ -12,7 +12,7 @@ import sqlite3
 from threading import Thread
 import time
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from history_export import DATE_FORMAT, export_history, parse_export_time
 from monitor_theme import ERROR, MUTED, SURFACE, WARNING, configure_theme
@@ -525,6 +525,9 @@ class Monitor:
         export_button.grid(row=0, column=2, padx=(12, 0))
         if history is None:
             export_button.state(["disabled"])
+        self.remote_url = os.getenv("SMARTHEAT_REMOTE_URL", "")
+        self.remote_window = None
+        ttk.Button(header, text="Удалённый доступ", command=self.open_remote).grid(row=0, column=3, padx=(8, 0))
 
         sensors = ttk.Frame(panel, style="Surface.TFrame", padding=(12, 7))
         sensors.grid(row=1, column=0, sticky="ew", pady=(0, 10))
@@ -556,6 +559,18 @@ class Monitor:
         self.chart.grid(row=3, column=0, sticky="nsew")
         self.update_rows(None, waiting=True)
         self.tick()
+
+    def open_remote(self):
+        if self.remote_window is not None and self.remote_window.winfo_exists():
+            self.remote_window.lift()
+            return
+        from remote_monitor import open_remote
+        address = simpledialog.askstring("Удалённый доступ", "HTTPS-адрес сервера SmartHeat",
+                                         initialvalue=self.remote_url, parent=self.window)
+        if address:
+            self.remote_url = address.strip()
+            self.remote_window = tk.Toplevel(self.window)
+            open_remote(self.remote_window, self.remote_url)
 
     def show_sensor_id(self, _event=None):
         selected = self.table.selection()
@@ -756,11 +771,20 @@ def show_monitor(controller, names):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("controller", type=IPv4Address, help="IPv4-адрес ESP32-S3")
+    parser.add_argument("controller", nargs="?", type=IPv4Address, help="IPv4-адрес ESP32-S3")
+    parser.add_argument("--remote", metavar="HTTPS_URL", help="адрес сервера удалённого доступа")
     parser.add_argument("--name", nargs=2, action="append", default=[], metavar=("NODE_ID", "NAME"),
                         help="название спутника в окне, параметр можно повторить")
     args = parser.parse_args()
-    show_monitor(args.controller, {node_id.upper(): name for node_id, name in args.name})
+    if args.remote and args.controller is None:
+        from remote_monitor import open_remote
+        window = tk.Tk()
+        if open_remote(window, args.remote):
+            window.mainloop()
+    elif args.controller is not None and not args.remote:
+        show_monitor(args.controller, {node_id.upper(): name for node_id, name in args.name})
+    else:
+        parser.error("укажи IPv4-адрес или --remote HTTPS_URL")
 
 
 if __name__ == "__main__":

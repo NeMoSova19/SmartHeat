@@ -4,6 +4,9 @@
 .env.*
 !.env.example
 controller.local.json
+controller.remote.json
+remote-pairing.json
+service.env
 secrets/
 *.key
 *.pem
@@ -13,6 +16,7 @@ ota-token.txt
 
 # Каталоги сборки и локальная конфигурация
 build/
+managed_components/
 build-*/
 *-build/
 cmake-build-*/
@@ -57,6 +61,14 @@ temp/
 *.tmp
 *.temp
 *.log
+*.sqlite3*
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.db-wal
+*.db-shm
+*.xlsx
 *.bak
 *.swp
 *~

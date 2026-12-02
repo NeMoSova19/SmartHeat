@@ -19,6 +19,7 @@
 #include "heat_log.h"
 #include "heat_settings_json.h"
 #include "history.h"
+#include "lan_api.h"
 #include "local_config.h"
 #include "network_time.h"
 #include "regulation.h"
@@ -200,11 +201,10 @@ esp_err_t get_heat_transitions(httpd_req_t *request)
     return send_json(request, response, ready);
 }
 
-esp_err_t get_telemetry(httpd_req_t *request)
+}
+
+cJSON *make_telemetry()
 {
-    if (!from_home_subnet(request)) {
-        return httpd_resp_send_err(request, HTTPD_403_FORBIDDEN, nullptr);
-    }
     auto *response = cJSON_CreateObject();
     auto *array = response ? cJSON_AddArrayToObject(response, "satellites") : nullptr;
     bool ready = array != nullptr;
@@ -225,7 +225,21 @@ esp_err_t get_telemetry(httpd_req_t *request)
                 (sync ? cJSON_AddNumberToObject(clock, "last_sync_utc_s", sync)
                       : cJSON_AddNullToObject(clock, "last_sync_utc_s"));
     }
-    return send_json(request, response, ready);
+    if (!ready) {
+        cJSON_Delete(response);
+        return nullptr;
+    }
+    return response;
+}
+
+namespace {
+esp_err_t get_telemetry(httpd_req_t *request)
+{
+    if (!from_home_subnet(request)) {
+        return httpd_resp_send_err(request, HTTPD_403_FORBIDDEN, nullptr);
+    }
+    auto *response = make_telemetry();
+    return send_json(request, response, response != nullptr);
 }
 
 esp_err_t send_heating(httpd_req_t *request, const HeatSnapshot &snapshot)
@@ -456,6 +470,8 @@ esp_err_t set_override(httpd_req_t *request)
         case OverrideResult::saved: return send_regulation(request);
         case OverrideResult::schedule_unavailable: return settings_error(request, "409 Conflict", "schedule_unavailable");
         case OverrideResult::storage_failed: return settings_error(request, "500 Internal Server Error", "settings_storage_failed");
+        case OverrideResult::maintenance: return settings_error(request, "409 Conflict", "maintenance");
+        case OverrideResult::expired: return settings_error(request, "409 Conflict", "expired");
     }
     return ESP_FAIL;
 }

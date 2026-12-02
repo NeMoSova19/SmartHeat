@@ -10,7 +10,9 @@ SmartHeat заменит существующий термостат кварт�
 спутников. [Проверки стенда](docs/11-firmware-setup.md#ble-bench).
 Показания доступны в домашней сети через [Python-монитор](docs/11-firmware-setup.md#telemetry-client).
 Получен [модуль реле для стенда](docs/02-hardware.md#relay-module).
-Сервер и мобильное приложение запланированы. [Среда разработки и результаты](docs/11-firmware-setup.md).
+[Сервер удалённого доступа](docs/11-firmware-setup.md#remote-access-setup) и
+режим Python-монитора с входом через Sova ID подготовлены для проверки на ESP32.
+Мобильное приложение запланировано.
 
 Для батарейных спутников выбран WeAct CH592F, для главного — ESP32-S3-N16R8 MINI.
 Для стенда используется [BLE](docs/03-communication.md#bench-ble).

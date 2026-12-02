@@ -124,5 +124,5 @@ struct RegulationSnapshot {
 
 RegulationSnapshot regulation_snapshot();
 bool update_regulation(const Regulation &settings);
-enum class OverrideResult { saved, schedule_unavailable, storage_failed };
-OverrideResult update_temperature_override(int centi_c);
+enum class OverrideResult { saved, schedule_unavailable, storage_failed, maintenance, expired };
+OverrideResult update_temperature_override(int centi_c, int64_t expires_utc_ms = 0);

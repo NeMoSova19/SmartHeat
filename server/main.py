@@ -1,0 +1,330 @@
+"""Сервер доступа к SmartHeat по HTTPS и исходящему WSS контроллера."""
+
+import asyncio
+from dataclasses import dataclass, field
+import json
+import os
+import secrets
+import time
+from uuid import uuid4
+
+from fastapi import FastAPI, Header, HTTPException, Response, WebSocket, WebSocketDisconnect
+import jwt
+from pydantic import BaseModel, ConfigDict, Field
+
+from .storage import Store, digest
+
+
+CLIENT_LIFETIME_MS = 30 * 86_400_000
+LIVE_WINDOW_MS = 20_000
+COMMAND_TIMEOUT_S = 5
+ROUTE = "/api/v1"
+
+
+def now_ms():
+    return time.time_ns() // 1_000_000
+
+
+def bearer(header, maximum=8192):
+    if header and header.startswith("Bearer "):
+        token = header[7:]
+        if token and len(token) <= maximum and not any(char.isspace() for char in token):
+            return token
+    return None
+
+
+class Identity:
+    def __init__(self, issuer, audience, clients):
+        if not issuer.startswith("https://") or not audience or not clients:
+            raise ValueError("Требуются HTTPS issuer, audience и допустимые OAuth-клиенты")
+        self.issuer = issuer.rstrip("/")
+        self.audience = audience
+        self.clients = clients
+        self.keys = jwt.PyJWKClient(
+            self.issuer + "/protocol/openid-connect/certs", timeout=4,
+        )
+
+    def owner(self, token):
+        if not token:
+            raise HTTPException(401, "identity_required")
+        try:
+            key = self.keys.get_signing_key_from_jwt(token)
+            claims = jwt.decode(
+                token, key.key, algorithms=["RS256"], issuer=self.issuer,
+                audience=self.audience, options={"require": ["iss", "aud", "sub", "exp", "iat"]},
+            )
+        except jwt.PyJWKClientConnectionError as error:
+            raise HTTPException(503, "identity_unavailable") from error
+        except jwt.PyJWTError as error:
+            raise HTTPException(401, "invalid_identity") from error
+        if claims.get("typ") != "Bearer" or claims.get("azp") not in self.clients or not claims["sub"]:
+            raise HTTPException(401, "invalid_identity")
+        return json.dumps((self.issuer, claims["sub"]), separators=(",", ":"))
+
+
+class StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+
+class NewClient(StrictModel):
+    name: str = Field(min_length=1, max_length=80)
+
+
+class Claim(StrictModel):
+    code: str = Field(min_length=16, max_length=128)
+
+
+class Command(StrictModel):
+    request_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+
+
+class Override(Command):
+    setpoint_centi_c: int | None = Field(strict=True, ge=1500, le=3500)
+
+
+class Enabled(Command):
+    enabled: bool = Field(strict=True)
+
+
+@dataclass
+class Device:
+    socket: WebSocket
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    pending_id: str | None = None
+    pending: asyncio.Future | None = None
+
+
+def create_app(store, identity):
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    devices = {}
+
+    @app.middleware("http")
+    async def disable_caching(request, call_next):
+        response = await call_next(request)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    def client(header):
+        token = bearer(header, 128)
+        if not token:
+            raise HTTPException(401, "client_required")
+        current = now_ms()
+        with store.open() as db:
+            row = db.execute(
+                "SELECT * FROM clients WHERE token_hash=? AND revoked_ms IS NULL AND expires_ms>?",
+                (digest(token), current),
+            ).fetchone()
+            if row is None:
+                raise HTTPException(401, "invalid_client")
+            if current - row["seen_ms"] >= 60_000:
+                db.execute("UPDATE clients SET seen_ms=? WHERE id=?", (current, row["id"]))
+        return row
+
+    def controller(controller_id, owner):
+        with store.open() as db:
+            row = db.execute(
+                "SELECT * FROM controllers WHERE id=? AND owner=?", (controller_id, owner),
+            ).fetchone()
+        if row is None:
+            raise HTTPException(404, "controller_not_found")
+        return row
+
+    def report(row):
+        online = bool(
+            row["id"] in devices and row["seen_ms"] is not None
+            and now_ms() - row["seen_ms"] <= LIVE_WINDOW_MS
+        )
+        return {
+            "id": row["id"], "name": row["name"], "online": online,
+            "observed_ms": row["seen_ms"],
+        }
+
+    @app.get("/health")
+    def health():
+        return {"status": "ok"}
+
+    @app.get(ROUTE + "/auth")
+    def auth():
+        return {"issuer": identity.issuer}
+
+    @app.post(ROUTE + "/clients")
+    def register_client(payload: NewClient, authorization: str | None = Header(None)):
+        owner = identity.owner(bearer(authorization))
+        current = now_ms()
+        client_id, token = uuid4().hex, secrets.token_urlsafe(32)
+        with store.open() as db:
+            db.execute(
+                "INSERT INTO clients VALUES (?, ?, ?, ?, ?, ?, NULL)",
+                (client_id, owner, payload.name, digest(token), current + CLIENT_LIFETIME_MS, current),
+            )
+        return {"id": client_id, "token": token, "expires_ms": current + CLIENT_LIFETIME_MS}
+
+    @app.get(ROUTE + "/clients")
+    def list_clients(authorization: str | None = Header(None)):
+        current = client(authorization)
+        with store.open() as db:
+            rows = db.execute(
+                "SELECT id, name, seen_ms FROM clients WHERE owner=? AND revoked_ms IS NULL"
+                " AND expires_ms>? ORDER BY seen_ms DESC, id",
+                (current["owner"], now_ms()),
+            ).fetchall()
+        return [dict(row, current=row["id"] == current["id"]) for row in rows]
+
+    @app.delete(ROUTE + "/clients/{client_id}", status_code=204)
+    async def revoke_client(client_id: str, authorization: str | None = Header(None)):
+        current = client(authorization)
+        with store.open() as db:
+            db.execute(
+                "UPDATE clients SET revoked_ms=? WHERE owner=? AND id=? AND revoked_ms IS NULL",
+                (now_ms(), current["owner"], client_id),
+            )
+        return Response(status_code=204)
+
+    @app.post(ROUTE + "/controllers/claim")
+    def claim_controller(payload: Claim, authorization: str | None = Header(None)):
+        current = client(authorization)
+        with store.open() as db:
+            row = db.execute(
+                "UPDATE controllers SET owner=?, claim_key=NULL WHERE claim_key=? AND owner IS NULL"
+                " RETURNING id, name",
+                (current["owner"], digest(payload.code)),
+            ).fetchone()
+        if row is None:
+            raise HTTPException(404, "invalid_claim")
+        return dict(row)
+
+    @app.get(ROUTE + "/controllers")
+    def list_controllers(authorization: str | None = Header(None)):
+        current = client(authorization)
+        with store.open() as db:
+            rows = db.execute(
+                "SELECT id, name, seen_ms FROM controllers WHERE owner=? ORDER BY name,id",
+                (current["owner"],),
+            ).fetchall()
+        return [report(row) for row in rows]
+
+    @app.get(ROUTE + "/controllers/{controller_id}/telemetry")
+    def telemetry(controller_id: str, authorization: str | None = Header(None)):
+        row = controller(controller_id, client(authorization)["owner"])
+        return dict(report(row), telemetry=json.loads(row["snapshot"]) if row["snapshot"] else None)
+
+    @app.get(ROUTE + "/controllers/{controller_id}/history")
+    def history(controller_id: str, after_ms: int = 0, authorization: str | None = Header(None)):
+        controller(controller_id, client(authorization)["owner"])
+        with store.open() as db:
+            rows = db.execute(
+                "SELECT observed_ms, telemetry FROM samples WHERE controller_id=? AND observed_ms>?"
+                " ORDER BY observed_ms LIMIT 256",
+                (controller_id, after_ms),
+            ).fetchall()
+        return [
+            {"observed_ms": row["observed_ms"], "telemetry": json.loads(row["telemetry"])}
+            for row in rows
+        ]
+
+    async def send_command(controller_id, request_id, message, authorization):
+        current = client(authorization)
+        row = controller(controller_id, current["owner"])
+        device = devices.get(controller_id)
+        if device is None or not report(row)["online"]:
+            raise HTTPException(503, "controller_offline")
+        if device.lock.locked():
+            raise HTTPException(409, "controller_busy")
+        async with device.lock:
+            with store.open() as db:
+                stored = db.execute(
+                    "INSERT OR IGNORE INTO commands VALUES (?, ?, ?, ?, 'pending')",
+                    (current["id"], request_id, controller_id, now_ms()),
+                )
+                if not stored.rowcount:
+                    raise HTTPException(409, "duplicate_request")
+            device.pending_id = uuid4().hex
+            device.pending = asyncio.get_running_loop().create_future()
+            outcome = "unknown"
+            try:
+                await asyncio.wait_for(device.socket.send_json({
+                    **message, "id": device.pending_id,
+                    "expires_utc_ms": now_ms() + COMMAND_TIMEOUT_S * 1000,
+                }), timeout=1)
+                outcome = await asyncio.wait_for(device.pending, timeout=COMMAND_TIMEOUT_S)
+            except (TimeoutError, RuntimeError, OSError, WebSocketDisconnect):
+                pass
+            finally:
+                device.pending.cancel()
+                device.pending = None
+                device.pending_id = None
+                with store.open() as db:
+                    db.execute(
+                        "UPDATE commands SET outcome=? WHERE client_id=? AND request_id=?",
+                        (outcome, current["id"], request_id),
+                    )
+        if outcome != "applied":
+            status = 504 if outcome == "unknown" else 409
+            raise HTTPException(status, outcome)
+        return {"request_id": request_id, "result": outcome}
+
+    @app.put(ROUTE + "/controllers/{controller_id}/override")
+    async def override(controller_id: str, payload: Override, authorization: str | None = Header(None)):
+        return await send_command(controller_id, payload.request_id, {
+            "type": "set_temporary_setpoint", "setpoint_centi_c": payload.setpoint_centi_c,
+        }, authorization)
+
+    @app.put(ROUTE + "/controllers/{controller_id}/enabled")
+    async def enabled(controller_id: str, payload: Enabled, authorization: str | None = Header(None)):
+        return await send_command(controller_id, payload.request_id, {
+            "type": "set_control_enabled", "enabled": payload.enabled,
+        }, authorization)
+
+    @app.websocket("/ws/device")
+    async def device_socket(socket: WebSocket):
+        token = bearer(socket.headers.get("authorization"), 128)
+        if not token:
+            await socket.close(code=1008)
+            return
+        with store.open() as db:
+            row = db.execute(
+                "SELECT id FROM controllers WHERE device_key=?", (digest(token),),
+            ).fetchone()
+        if row is None or row["id"] in devices:
+            await socket.close(code=1008)
+            return
+        controller_id = row["id"]
+        device = devices[controller_id] = Device(socket)
+        try:
+            await socket.accept()
+            while True:
+                text = await asyncio.wait_for(socket.receive_text(), timeout=LIVE_WINDOW_MS / 1000)
+                if len(text.encode("utf-8")) > 32_768:
+                    await socket.close(code=1009)
+                    return
+                message = json.loads(text)
+                if not isinstance(message, dict):
+                    raise ValueError("invalid device message")
+                if message.get("type") == "telemetry":
+                    snapshot = message.get("data")
+                    if not isinstance(snapshot, dict) or not isinstance(snapshot.get("satellites"), list):
+                        raise ValueError("invalid telemetry")
+                    store.save_snapshot(controller_id, now_ms(), snapshot)
+                elif (message.get("type") == "result" and device.pending is not None
+                      and not device.pending.done() and message.get("id") == device.pending_id):
+                    result = message.get("result")
+                    if result in ("applied", "clock_unavailable", "storage_failed", "maintenance", "expired", "schedule_unavailable", "invalid_setpoint", "invalid_settings"):
+                        device.pending.set_result(result)
+        except WebSocketDisconnect:
+            pass
+        except (ValueError, TimeoutError, KeyError):
+            await socket.close(code=1008)
+        finally:
+            del devices[controller_id]
+            if device.pending is not None and not device.pending.done():
+                device.pending.set_result("unknown")
+
+    return app
+
+
+def app_from_env():
+    identity = Identity(
+        os.environ["SMARTHEAT_OIDC_ISSUER"], os.environ.get("SMARTHEAT_OIDC_AUDIENCE", "smartheat-api"),
+        frozenset(filter(None, os.environ.get("SMARTHEAT_OIDC_CLIENTS", "smartheat-desktop").split(","))),
+    )
+    return create_app(Store(os.environ["SMARTHEAT_DB"]), identity)

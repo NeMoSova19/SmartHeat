@@ -1,0 +1,121 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Thread
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+
+from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi.testclient import TestClient
+import jwt
+
+from server.main import Identity, create_app
+from server.storage import Store, digest
+
+
+class RemoteAccessTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.store = Store(Path(directory.name) / "smartheat.sqlite3")
+        self.identity = Identity("https://identity.example", "smartheat-api", {"smartheat-desktop"})
+        self.addCleanup(patch.stopall)
+        patch.object(self.identity.keys, "get_signing_key_from_jwt",
+                     return_value=SimpleNamespace(key=self.key.public_key())).start()
+        self.api = self.enterContext(TestClient(create_app(self.store, self.identity)))
+        self.device_id = uuid4().hex
+        self.device_key = "virtual-device-key"
+        self.claim_code = "one-time-virtual-controller-code"
+        with self.store.open() as db:
+            db.execute("INSERT INTO controllers (id,name,device_key,claim_key) VALUES (?,?,?,?)",
+                       (self.device_id, "Staging ESP32", digest(self.device_key), digest(self.claim_code)))
+
+    def oidc(self, subject, **changes):
+        now = int(time.time())
+        claims = {
+            "azp": "smartheat-desktop", "aud": "smartheat-api", "typ": "Bearer", "sub": subject,
+            "iss": self.identity.issuer, "iat": now, "exp": now + 300,
+        }
+        claims.update(changes)
+        return jwt.encode(claims, self.key, algorithm="RS256")
+
+    def login(self, subject, name):
+        response = self.api.post("/api/v1/clients", json={"name": name},
+                                 headers={"Authorization": f"Bearer {self.oidc(subject)}"})
+        self.assertEqual(response.status_code, 200, response.text)
+        data = response.json()
+        return data["id"], {"Authorization": f"Bearer {data['token']}"}
+
+    def claim(self, headers):
+        return self.api.post("/api/v1/controllers/claim", headers=headers, json={"code": self.claim_code})
+
+    def test_untrusted_or_unrelated_tokens(self):
+        self.assertEqual(self.api.get("/api/v1/controllers").status_code, 401)
+        for claims in ({"aud": "other"}, {"azp": "unrelated"}, {"typ": "ID"},
+                       {"exp": 0}, {"iss": "https://unrelated.example"}):
+            token = self.oidc("owner", **claims)
+            response = self.api.post("/api/v1/clients", json={"name": "PC"},
+                                     headers={"Authorization": f"Bearer {token}"})
+            self.assertEqual(response.status_code, 401, response.text)
+
+    def test_link_once_and_revoke_one_client(self):
+        _, main = self.login("owner", "PC")
+        second_id, second = self.login("owner", "Laptop")
+        _, unrelated = self.login("unrelated", "Other PC")
+        self.assertEqual(self.api.get("/api/v1/controllers", headers=main).json(), [])
+        self.assertEqual(self.claim(main).json()["id"], self.device_id)
+        self.assertEqual(self.claim(unrelated).status_code, 404)
+        path = f"/api/v1/controllers/{self.device_id}/telemetry"
+        self.assertEqual(self.api.get(path, headers=unrelated).status_code, 404)
+        self.assertEqual(self.api.get(path, headers=second).status_code, 200)
+        reply = self.api.delete(f"/api/v1/clients/{second_id}", headers=unrelated)
+        self.assertEqual(reply.status_code, 204)
+        self.assertEqual(self.api.get(path, headers=second).status_code, 200)
+        self.assertEqual(self.api.delete(f"/api/v1/clients/{second_id}", headers=main).status_code, 204)
+        self.assertEqual(self.api.get(path, headers=second).status_code, 401)
+        self.assertEqual(self.api.get(path, headers=main).status_code, 200)
+
+    def test_device_telemetry_command_confirmation_and_disconnect(self):
+        _, credentials = self.login("owner", "PC")
+        self.assertEqual(self.claim(credentials).status_code, 200)
+        path = f"/api/v1/controllers/{self.device_id}"
+        command = {"request_id": uuid4().hex, "setpoint_centi_c": 2230}
+        self.assertEqual(self.api.put(path + "/override", json=command, headers=credentials).status_code, 503)
+
+        with self.api.websocket_connect("/ws/device", headers={"Authorization": f"Bearer {self.device_key}"}) as ws:
+            ws.send_json({"type": "telemetry", "data": {"satellites": [{"temperature_centi_c": 2100}]}})
+            deadline = time.monotonic() + 2
+            while not self.api.get(path + "/telemetry", headers=credentials).json()["online"]:
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.01)
+            history = self.api.get(path + "/history", headers=credentials).json()
+            self.assertEqual(history[0]["telemetry"]["satellites"][0]["temperature_centi_c"], 2100)
+
+            responses = []
+            action = Thread(target=lambda: responses.append(
+                self.api.put(path + "/override", json=command, headers=credentials)))
+            action.start()
+            incoming = json.loads(ws.receive_text())
+            self.assertGreater(incoming["expires_utc_ms"], int(time.time() * 1000))
+            self.assertEqual(incoming["setpoint_centi_c"], 2230)
+            self.assertTrue(action.is_alive())
+            ws.send_json({"type": "result", "id": incoming["id"], "result": "applied"})
+            action.join(timeout=3)
+            self.assertEqual(responses[0].json(), {"request_id": command["request_id"], "result": "applied"})
+            self.assertEqual(self.api.put(path + "/override", json=command, headers=credentials).status_code, 409)
+
+        snapshot = self.api.get(path + "/telemetry", headers=credentials).json()
+        self.assertFalse(snapshot["online"])
+        self.assertIsNotNone(snapshot["observed_ms"])
+        self.assertEqual(self.api.put(path + "/override", json=command, headers=credentials).status_code, 503)
+
+
+if __name__ == "__main__":
+    unittest.main()

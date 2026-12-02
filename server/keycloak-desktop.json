@@ -1,0 +1,24 @@
+{
+  "clientId": "smartheat-desktop",
+  "name": "SmartHeat Desktop",
+  "protocol": "openid-connect",
+  "enabled": true,
+  "publicClient": true,
+  "standardFlowEnabled": true,
+  "implicitFlowEnabled": false,
+  "directAccessGrantsEnabled": false,
+  "serviceAccountsEnabled": false,
+  "redirectUris": ["http://127.0.0.1:49155/smartheat"],
+  "webOrigins": [],
+  "attributes": {"pkce.code.challenge.method": "S256"},
+  "protocolMappers": [{
+    "name": "SmartHeat API",
+    "protocol": "openid-connect",
+    "protocolMapper": "oidc-audience-mapper",
+    "config": {
+      "included.custom.audience": "smartheat-api",
+      "access.token.claim": "true",
+      "id.token.claim": "false"
+    }
+  }]
+}
