@@ -4,10 +4,12 @@ import base64
 import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import os
+from pathlib import Path
 import secrets
 from time import monotonic
 from urllib.error import HTTPError
-from urllib.parse import parse_qs, urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import uuid4
 import webbrowser
@@ -19,6 +21,22 @@ CLIENT_ID = "smartheat-desktop"
 CALLBACK_PATH = "/smartheat"
 CALLBACK_PORT = 49155
 KEYRING_SERVICE = "SmartHeat Remote"
+
+
+def configured_server():
+    address = os.getenv("SMARTHEAT_REMOTE_URL", "").strip()
+    if address:
+        return address
+    profile = Path(os.getenv("LOCALAPPDATA") or Path.home()) / "SmartHeat" / "controller.remote.json"
+    try:
+        configuration = json.loads(profile.read_text(encoding="utf-8-sig"))
+        address = urlsplit(configuration["remote_url"])
+    except (OSError, KeyError, TypeError, ValueError, AttributeError):
+        return None
+    if (address.scheme == "wss" and address.hostname and address.username is None and not address.query
+            and not address.fragment and address.path.endswith("/ws/device")):
+        return urlunsplit(("https", address.netloc, address.path.removesuffix("/ws/device"), "", ""))
+    return None
 
 
 class RejectRedirects(HTTPRedirectHandler):
@@ -127,12 +145,12 @@ class RemoteClient:
             self.credentials.delete_password(KEYRING_SERVICE, self.base)
             self.token = None
 
-    def set_enabled(self, controller, enabled):
+    def set_enabled(self, controller, enabled, *, token=None):
         return self.call(f"controllers/{controller}/enabled", "PUT", {
             "request_id": uuid4().hex, "enabled": enabled,
-        })
+        }, token=token)
 
-    def override(self, controller, setpoint):
+    def override(self, controller, setpoint, *, token=None):
         return self.call(f"controllers/{controller}/override", "PUT", {
             "request_id": uuid4().hex, "setpoint_centi_c": setpoint,
-        })
+        }, token=token)
