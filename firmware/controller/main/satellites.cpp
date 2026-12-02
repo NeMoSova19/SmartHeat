@@ -11,8 +11,10 @@
 #include "nimble/nimble_port_freertos.h"
 
 #include "heat_control.h"
+#include "history.h"
 #include "local_config.h"
 #include "satellites.h"
+#include "settings_store.h"
 #include "telemetry.h"
 
 namespace {
@@ -29,7 +31,19 @@ struct LastPacket {
 std::array<LastPacket, 16> last_packets;
 // Первый элемент списка ID служебный, показания хранятся только для зарегистрированных узлов.
 std::array<SatelliteReading, std::size(satellite_ids) - 1> readings;
+std::array<SatelliteConfig, std::size(satellite_ids) - 1> configs;
 portMUX_TYPE readings_lock = portMUX_INITIALIZER_UNLOCKED;
+
+void config_key(std::size_t index, char (&key)[13])
+{
+    auto *out = key;
+    for (const char *ch = satellite_ids[index + 1]; *ch; ++ch) {
+        if (*ch != ':') {
+            *out++ = *ch;
+        }
+    }
+    *out = '\0';
+}
 
 bool repeated(const uint8_t *address, uint16_t sequence)
 {
@@ -98,7 +112,8 @@ void receive(const ble_gap_disc_desc &report)
         portENTER_CRITICAL(&readings_lock);
         readings[index] = reading;
         portEXIT_CRITICAL(&readings_lock);
-        notify_heat_control(index);
+        record_sample(index, reading);
+        notify_heat_control();
     }
     const char *registration = paired ? "paired" : "discovered";
     if (status == SH_SAMPLE_SENSOR_ERROR) {
@@ -151,6 +166,42 @@ SatelliteReading satellite_reading(std::size_t index)
     const auto reading = readings[index];
     portEXIT_CRITICAL(&readings_lock);
     return reading;
+}
+
+SatelliteConfig satellite_config(std::size_t index)
+{
+    portENTER_CRITICAL(&readings_lock);
+    const auto config = configs[index];
+    portEXIT_CRITICAL(&readings_lock);
+    return config;
+}
+
+bool save_satellite_config(std::size_t index, const SatelliteConfig &config)
+{
+    char key[13];
+    config_key(index, key);
+    if (!write_setting("satellites", key, config)) {
+        return false;
+    }
+    portENTER_CRITICAL(&readings_lock);
+    configs[index] = config;
+    portEXIT_CRITICAL(&readings_lock);
+    return true;
+}
+
+void load_satellite_configs()
+{
+    for (std::size_t index = 0; index < configs.size(); ++index) {
+        char key[13];
+        config_key(index, key);
+        SatelliteConfig saved{};
+        if (read_setting("satellites", key, saved) && saved.name[48] == '\0' && saved.room <= 1 &&
+            saved.weight <= 100) {
+            configs[index] = saved;
+        } else {
+            configs[index].room = std::strcmp(satellite_ids[index + 1], heat_room_node_id) == 0;
+        }
+    }
 }
 
 void start_satellite_scan()

@@ -75,7 +75,7 @@ def display(satellites):
         humidity = "-" if humidity is None else f"{humidity / 100:.2f}"
         age = "-" if age is None else f"{age / 1000:.1f}"
         status = STATUSES[sensor["status"]]
-        print(f"{sensor['node_id']:17}  {temperature:>9}  {humidity:>9}  {age:>10}  {status}")
+        print(f"{sensor.get('name', sensor['node_id']):17}  {temperature:>9}  {humidity:>9}  {age:>10}  {status}")
     sys.stdout.flush()
 
 

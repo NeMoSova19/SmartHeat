@@ -4,6 +4,7 @@
 #include "esp_flash.h"
 #include "esp_log.h"
 #include "heat_control.h"
+#include "history.h"
 #include "nvs_flash.h"
 #include "satellites.h"
 
@@ -30,6 +31,8 @@ extern "C" void app_main()
     }
 
     ESP_ERROR_CHECK(nvs_flash_init());
+    start_history();
+    load_satellite_configs();
     start_heat_control();
     start_satellite_scan();
     start_wifi();

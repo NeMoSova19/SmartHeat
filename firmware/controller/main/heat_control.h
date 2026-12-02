@@ -14,6 +14,8 @@ enum class HeatReason {
     minimum_off,
     minimum_on,
     below_setpoint,
+    pid_pulse,
+    pid_idle,
 };
 
 constexpr int heat_setpoint_min_centi_c = 1500;
@@ -59,6 +61,14 @@ struct HeatSnapshot {
     HeatSettings settings;
     HeatDecision decision;
     bool relay_commanded{};
+    int effective_setpoint{};
+    SatelliteReading feedback{};
+    const char *node_id{};
+    int requested_permille{};
+    int applied_permille{-1};
+    int64_t duty_interval_ms{};
+    const char *profile{"manual"};
+    int64_t override_until_utc_s{};
 };
 
 constexpr bool valid_heat_delay(int seconds)
@@ -82,7 +92,8 @@ constexpr int64_t heat_remaining_ms(int64_t until_us, int64_t now_us)
 }
 
 constexpr HeatDecision evaluate_heat(HeatState &state, const SatelliteReading &reading,
-                                     const HeatSettings &settings, int64_t now_us)
+                                     const HeatSettings &settings, int64_t now_us,
+                                     const bool *pid_request = nullptr)
 {
     HeatDecision next{};
     const auto &timings = settings.timings;
@@ -104,14 +115,14 @@ constexpr HeatDecision evaluate_heat(HeatState &state, const SatelliteReading &r
                 next.reason = HeatReason::stale;
                 break;
             case ReadingStatus::fresh:
-                if (reading.temperature_centi_c >= settings.setpoint_centi_c) {
-                    next.reason = HeatReason::setpoint_met;
+                if (pid_request ? !*pid_request : reading.temperature_centi_c >= settings.setpoint_centi_c) {
+                    next.reason = pid_request ? HeatReason::pid_idle : HeatReason::setpoint_met;
                     if (was_requested && now_us < on_until_us) {
                         next.requested = true;
                         next.reason = HeatReason::minimum_on;
                         next.minimum_on_remaining_ms = heat_remaining_ms(on_until_us, now_us);
                     }
-                } else if (!was_requested &&
+                } else if (!pid_request && !was_requested &&
                            reading.temperature_centi_c > settings.setpoint_centi_c - settings.hysteresis_centi_c) {
                     next.reason = HeatReason::hysteresis;
                 } else if (next.startup_delay_remaining_ms > 0) {
@@ -120,7 +131,7 @@ constexpr HeatDecision evaluate_heat(HeatState &state, const SatelliteReading &r
                     next.reason = HeatReason::minimum_off;
                 } else {
                     next.requested = true;
-                    next.reason = HeatReason::below_setpoint;
+                    next.reason = pid_request ? HeatReason::pid_pulse : HeatReason::below_setpoint;
                 }
                 break;
         }
@@ -144,4 +155,4 @@ const char *heat_mode_name();
 HeatSnapshot heat_snapshot();
 bool update_heat_settings(const HeatSettingsUpdate &update, HeatSnapshot &snapshot);
 void start_heat_control();
-void notify_heat_control(std::size_t index);
+void notify_heat_control();

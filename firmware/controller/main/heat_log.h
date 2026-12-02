@@ -35,6 +35,27 @@ public:
         return entries[(write_index + entries.size() - count + index) % entries.size()];
     }
 
+    int duty_permille(int64_t from_ms, int64_t to_ms) const
+    {
+        if (from_ms >= to_ms || (count == entries.size() && (*this)[0].uptime_ms > from_ms)) {
+            return -1;
+        }
+        bool on{};
+        int64_t on_ms{};
+        auto cursor = from_ms;
+        for (std::size_t index = 0; index < count; ++index) {
+            const auto &entry = (*this)[index];
+            if (entry.uptime_ms > from_ms) {
+                if (on) {
+                    on_ms += entry.uptime_ms - cursor;
+                }
+                cursor = entry.uptime_ms;
+            }
+            on = entry.requested;
+        }
+        return static_cast<int>(1000 * (on_ms + (on ? to_ms - cursor : 0)) / (to_ms - from_ms));
+    }
+
 private:
     std::array<HeatTransition, 64> entries{};
     std::size_t write_index{};

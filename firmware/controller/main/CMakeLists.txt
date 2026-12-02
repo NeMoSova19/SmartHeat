@@ -1,7 +1,7 @@
 if(SMARTHEAT_RELAY_BENCH AND SMARTHEAT_RELAY_AUTO)
     message(FATAL_ERROR "SmartHeat: выберите один режим стенда с реле")
 endif()
-set(controller_sources "main.cpp" "satellites.cpp" "wifi.cpp" "lan_api.cpp" "heat_control.cpp" "heat_settings_json.cpp")
+set(controller_sources "main.cpp" "satellites.cpp" "wifi.cpp" "lan_api.cpp" "heat_control.cpp" "heat_settings_json.cpp" "history.cpp" "network_time.cpp")
 if(SMARTHEAT_RELAY_BENCH)
     list(APPEND controller_sources "relay_bench.cpp")
 endif()

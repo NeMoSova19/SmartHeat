@@ -1,8 +1,11 @@
+#include <algorithm>
+#include <charconv>
 #include <cstring>
 #include <iterator>
 #include <memory>
 #include <new>
 #include <strings.h>
+#include <string_view>
 
 #include "cJSON.h"
 #include "esp_http_server.h"
@@ -15,7 +18,10 @@
 #include "heat_control.h"
 #include "heat_log.h"
 #include "heat_settings_json.h"
+#include "history.h"
 #include "local_config.h"
+#include "network_time.h"
+#include "regulation.h"
 #include "satellites.h"
 
 namespace {
@@ -23,7 +29,13 @@ constexpr char tag[] = "lan_api";
 constexpr char telemetry_path[] = "/api/v1/telemetry";
 constexpr char heating_path[] = "/api/v1/heating";
 constexpr char transitions_path[] = "/api/v1/heating/transitions";
+constexpr char regulation_path[] = "/api/v1/regulation";
+constexpr char override_path[] = "/api/v1/regulation/override";
+constexpr char satellite_path[] = "/api/v1/satellites";
+constexpr char history_path[] = "/api/v1/history";
+constexpr char events_path[] = "/api/v1/events";
 constexpr std::size_t max_settings_body = 256;
+constexpr int satellite_count = std::size(satellite_ids) - 1;
 
 bool from_home_subnet(httpd_req_t *request)
 {
@@ -71,6 +83,7 @@ const char *reading_status_name(ReadingStatus status)
 bool add_satellite(cJSON *array, std::size_t index)
 {
     const auto reading = satellite_reading(index);
+    const auto config = satellite_config(index);
     const bool received = reading.received_at_us != 0;
     const auto now_us = esp_timer_get_time();
     const int64_t age_us = received ? now_us - reading.received_at_us : 0;
@@ -81,6 +94,9 @@ bool add_satellite(cJSON *array, std::size_t index)
         return false;
     }
     return cJSON_AddStringToObject(entry, "node_id", satellite_ids[index + 1]) &&
+           cJSON_AddStringToObject(entry, "name", config.name[0] ? config.name : satellite_ids[index + 1]) &&
+           cJSON_AddBoolToObject(entry, "room", config.room) &&
+           cJSON_AddNumberToObject(entry, "weight", config.weight) &&
            cJSON_AddStringToObject(entry, "status", reading_status_name(status)) &&
            (received ? cJSON_AddNumberToObject(entry, "age_ms", age_us / 1000)
                      : cJSON_AddNullToObject(entry, "age_ms")) &&
@@ -98,7 +114,7 @@ bool fill_heating(cJSON *heating, const HeatSnapshot &snapshot)
 {
     const auto &decision = snapshot.decision;
     const auto &settings = snapshot.settings;
-    const bool configured = heat_room_node_id[0] != '\0';
+    const bool configured = satellite_count > 0;
     return heating &&
            cJSON_AddStringToObject(heating, "mode", heat_mode_name()) &&
            cJSON_AddBoolToObject(heating, "requested", decision.requested) &&
@@ -112,7 +128,18 @@ bool fill_heating(cJSON *heating, const HeatSnapshot &snapshot)
            cJSON_AddNumberToObject(heating, "startup_delay_remaining_ms", decision.startup_delay_remaining_ms) &&
            cJSON_AddNumberToObject(heating, "minimum_off_remaining_ms", decision.minimum_off_remaining_ms) &&
            cJSON_AddNumberToObject(heating, "minimum_on_remaining_ms", decision.minimum_on_remaining_ms) &&
-           (configured ? cJSON_AddStringToObject(heating, "node_id", heat_room_node_id)
+           cJSON_AddStringToObject(heating, "profile", snapshot.profile) &&
+           cJSON_AddNumberToObject(heating, "effective_setpoint_centi_c", snapshot.effective_setpoint) &&
+           cJSON_AddNumberToObject(heating, "requested_permille", snapshot.requested_permille) &&
+           cJSON_AddNumberToObject(heating, "duty_interval_ms", snapshot.duty_interval_ms) &&
+           (snapshot.applied_permille >= 0 ? cJSON_AddNumberToObject(heating, "applied_permille", snapshot.applied_permille)
+                                           : cJSON_AddNullToObject(heating, "applied_permille")) &&
+           (snapshot.override_until_utc_s ? cJSON_AddNumberToObject(heating, "override_until_utc_s", snapshot.override_until_utc_s)
+                                          : cJSON_AddNullToObject(heating, "override_until_utc_s")) &&
+           (snapshot.feedback.sensor_ok
+                ? cJSON_AddNumberToObject(heating, "control_temperature_centi_c", snapshot.feedback.temperature_centi_c)
+                : cJSON_AddNullToObject(heating, "control_temperature_centi_c")) &&
+           (snapshot.node_id ? cJSON_AddStringToObject(heating, "node_id", snapshot.node_id)
                        : cJSON_AddNullToObject(heating, "node_id")) &&
            (configured ? cJSON_AddNumberToObject(heating, "setpoint_centi_c", settings.setpoint_centi_c)
                        : cJSON_AddNullToObject(heating, "setpoint_centi_c"));
@@ -180,6 +207,16 @@ esp_err_t get_telemetry(httpd_req_t *request)
     if (ready) {
         ready = fill_heating(cJSON_AddObjectToObject(response, "heating"), heat_snapshot());
     }
+    if (ready) {
+        auto *clock = cJSON_AddObjectToObject(response, "clock");
+        const auto utc = current_utc_s();
+        const auto sync = last_clock_sync_utc_s();
+        ready = clock && cJSON_AddBoolToObject(clock, "time_valid", utc != 0) &&
+                cJSON_AddNumberToObject(clock, "sync_interval_s", clock_sync_interval_s) &&
+                (utc ? cJSON_AddNumberToObject(clock, "utc_s", utc) : cJSON_AddNullToObject(clock, "utc_s")) &&
+                (sync ? cJSON_AddNumberToObject(clock, "last_sync_utc_s", sync)
+                      : cJSON_AddNullToObject(clock, "last_sync_utc_s"));
+    }
     return send_json(request, response, ready);
 }
 
@@ -196,21 +233,13 @@ esp_err_t settings_error(httpd_req_t *request, const char *status, const char *c
     return send_json(request, response, response && cJSON_AddStringToObject(response, "error", code));
 }
 
-esp_err_t heating(httpd_req_t *request)
+bool read_settings_body(httpd_req_t *request, char *body, std::size_t capacity, esp_err_t &result)
 {
-    if (!from_home_subnet(request)) {
-        return httpd_resp_send_err(request, HTTPD_403_FORBIDDEN, nullptr);
-    }
-    if (request->method == HTTP_GET) {
-        return send_heating(request, heat_snapshot());
-    }
-    if (heat_room_node_id[0] == '\0') {
-        return settings_error(request, "409 Conflict", "unconfigured");
-    }
-    if (request->content_len > max_settings_body) {
+    if (request->content_len > capacity) {
         httpd_resp_set_hdr(request, "Connection", "close");
         settings_error(request, "413 Content Too Large", "body_too_large");
-        return ESP_FAIL;
+        result = ESP_FAIL;
+        return false;
     }
 
     char content_type[64]{};
@@ -219,32 +248,339 @@ esp_err_t heating(httpd_req_t *request)
     if (httpd_req_get_hdr_value_str(request, "Content-Type", content_type, sizeof(content_type)) != ESP_OK ||
         strncasecmp(content_type, json_type, json_type_length) != 0 ||
         (content_type[json_type_length] != '\0' && content_type[json_type_length] != ';')) {
-        return settings_error(request, "415 Unsupported Media Type", "unsupported_media_type");
+        result = settings_error(request, "415 Unsupported Media Type", "unsupported_media_type");
+        return false;
     }
 
-    char body[max_settings_body];
     std::size_t offset = 0;
     while (offset < request->content_len) {
         const int count = httpd_req_recv(request, body + offset, request->content_len - offset);
         if (count == HTTPD_SOCK_ERR_TIMEOUT) {
             settings_error(request, "408 Request Timeout", "body_timeout");
-            return ESP_FAIL;
+            result = ESP_FAIL;
+            return false;
         }
         if (count <= 0) {
-            return ESP_FAIL;
+            result = ESP_FAIL;
+            return false;
         }
         offset += static_cast<std::size_t>(count);
     }
 
+    return true;
+}
+
+esp_err_t heating(httpd_req_t *request)
+{
+    if (!from_home_subnet(request)) {
+        return httpd_resp_send_err(request, HTTPD_403_FORBIDDEN, nullptr);
+    }
+    if (request->method == HTTP_GET) {
+        return send_heating(request, heat_snapshot());
+    }
+    if (!satellite_count) {
+        return settings_error(request, "409 Conflict", "unconfigured");
+    }
+    char body[max_settings_body];
+    esp_err_t result{};
+    if (!read_settings_body(request, body, sizeof(body), result)) {
+        return result;
+    }
     HeatSettingsUpdate update{};
-    if (const char *error = parse_heat_settings(body, offset, update)) {
+    if (const char *error = parse_heat_settings(body, request->content_len, update)) {
         return settings_error(request, "400 Bad Request", error);
     }
     HeatSnapshot snapshot{};
     if (!update_heat_settings(update, snapshot)) {
         return settings_error(request, "500 Internal Server Error", "settings_storage_failed");
     }
-    return send_heating(request, snapshot);
+    return send_heating(request, heat_snapshot());
+}
+
+using Json = std::unique_ptr<cJSON, decltype(&cJSON_Delete)>;
+
+Json parse_object(const char *body, std::size_t size, int fields)
+{
+    Json root(nullptr, cJSON_Delete);
+    const std::string_view text(body, size);
+    if (!size || text.find('\0') != text.npos || text.find("\\u0000") != text.npos ||
+        std::count_if(text.begin(), text.end(), [](char ch) { return ch == '{' || ch == '['; }) > 8) {
+        return root;
+    }
+    const char *end{};
+    root.reset(cJSON_ParseWithLengthOpts(body, size, &end, false));
+    if (root) {
+        while (end < body + size && (*end == ' ' || *end == '\r' || *end == '\n' || *end == '\t')) {
+            ++end;
+        }
+        if (end != body + size || !cJSON_IsObject(root.get()) || cJSON_GetArraySize(root.get()) != fields) {
+            root.reset();
+        }
+    }
+    return root;
+}
+
+template <typename Integer>
+bool integer(const cJSON *root, const char *key, Integer &value)
+{
+    const auto *item = cJSON_GetObjectItemCaseSensitive(root, key);
+    if (!cJSON_IsNumber(item) || item->valuedouble != item->valueint) {
+        return false;
+    }
+    value = item->valueint;
+    return true;
+}
+
+int find_satellite(const char *id)
+{
+    for (int index = 0; index < satellite_count; ++index) {
+        if (std::strcmp(satellite_ids[index + 1], id) == 0) {
+            return index;
+        }
+    }
+    return -1;
+}
+
+constexpr const char *strategies[] = {"single_room", "coldest_room", "weighted_average"};
+
+esp_err_t send_regulation(httpd_req_t *request)
+{
+    const auto snapshot = regulation_snapshot();
+    const auto &settings = snapshot.settings;
+    auto *object = cJSON_CreateObject();
+    const bool ready = object && cJSON_AddBoolToObject(object, "pid", settings.pid) &&
+        cJSON_AddStringToObject(object, "strategy", strategies[static_cast<int>(settings.strategy)]) &&
+        cJSON_AddNumberToObject(object, "kp_milli", settings.kp_milli) &&
+        cJSON_AddNumberToObject(object, "ki_micro", settings.ki_micro) &&
+        cJSON_AddNumberToObject(object, "kd_milli", settings.kd_milli) &&
+        cJSON_AddNumberToObject(object, "window_s", settings.window_s) &&
+        (settings.room_index >= 0 ? cJSON_AddStringToObject(object, "primary_node_id", satellite_ids[settings.room_index + 1])
+                                  : cJSON_AddNullToObject(object, "primary_node_id")) &&
+        cJSON_AddBoolToObject(object, "schedule", settings.schedule) &&
+        cJSON_AddNumberToObject(object, "day_start_min", settings.day_start_min) &&
+        cJSON_AddNumberToObject(object, "night_start_min", settings.night_start_min) &&
+        cJSON_AddNumberToObject(object, "day_centi_c", settings.day_centi_c) &&
+        cJSON_AddNumberToObject(object, "night_centi_c", settings.night_centi_c) &&
+        cJSON_AddNumberToObject(object, "utc_offset_min", settings.utc_offset_min) &&
+        (snapshot.override_until_utc_s
+            ? cJSON_AddNumberToObject(object, "override_centi_c", snapshot.override_centi_c)
+            : cJSON_AddNullToObject(object, "override_centi_c")) &&
+        (snapshot.override_until_utc_s
+            ? cJSON_AddNumberToObject(object, "override_until_utc_s", snapshot.override_until_utc_s)
+            : cJSON_AddNullToObject(object, "override_until_utc_s"));
+    return send_json(request, object, ready);
+}
+
+esp_err_t set_regulation(httpd_req_t *request)
+{
+    if (!from_home_subnet(request)) {
+        return httpd_resp_send_err(request, HTTPD_403_FORBIDDEN, nullptr);
+    }
+    if (request->method == HTTP_GET) {
+        return send_regulation(request);
+    }
+    char body[512];
+    esp_err_t result{};
+    if (!read_settings_body(request, body, sizeof(body), result)) {
+        return result;
+    }
+    auto root = parse_object(body, request->content_len, 13);
+    const auto *pid = cJSON_GetObjectItemCaseSensitive(root.get(), "pid");
+    const auto *schedule = cJSON_GetObjectItemCaseSensitive(root.get(), "schedule");
+    const auto *strategy = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root.get(), "strategy"));
+    const auto *room = cJSON_GetObjectItemCaseSensitive(root.get(), "primary_node_id");
+    Regulation settings{};
+    const auto strategy_id = std::find_if(std::begin(strategies), std::end(strategies), [strategy](const char *value) {
+        return strategy && std::strcmp(strategy, value) == 0;
+    });
+    if (!cJSON_IsBool(pid) || !cJSON_IsBool(schedule) || strategy_id == std::end(strategies) ||
+        !(cJSON_IsNull(room) || cJSON_IsString(room)) ||
+        !integer(root.get(), "kp_milli", settings.kp_milli) || !integer(root.get(), "ki_micro", settings.ki_micro) ||
+        !integer(root.get(), "kd_milli", settings.kd_milli) || !integer(root.get(), "window_s", settings.window_s) ||
+        !integer(root.get(), "day_start_min", settings.day_start_min) ||
+        !integer(root.get(), "night_start_min", settings.night_start_min) ||
+        !integer(root.get(), "day_centi_c", settings.day_centi_c) ||
+        !integer(root.get(), "night_centi_c", settings.night_centi_c) ||
+        !integer(root.get(), "utc_offset_min", settings.utc_offset_min)) {
+        return settings_error(request, "400 Bad Request", "invalid_settings");
+    }
+    settings.pid = cJSON_IsTrue(pid);
+    settings.schedule = cJSON_IsTrue(schedule);
+    settings.strategy = static_cast<RoomStrategy>(strategy_id - std::begin(strategies));
+    if (cJSON_IsString(room)) {
+        settings.room_index = find_satellite(room->valuestring);
+        if (settings.room_index < 0) {
+            return settings_error(request, "404 Not Found", "unknown_satellite");
+        }
+    }
+    if (!valid_regulation(settings, satellite_count)) {
+        return settings_error(request, "400 Bad Request", "invalid_settings");
+    }
+    return update_regulation(settings) ? send_regulation(request)
+                                      : settings_error(request, "500 Internal Server Error", "settings_storage_failed");
+}
+
+esp_err_t set_override(httpd_req_t *request)
+{
+    if (!from_home_subnet(request)) {
+        return httpd_resp_send_err(request, HTTPD_403_FORBIDDEN, nullptr);
+    }
+    char body[max_settings_body];
+    esp_err_t result{};
+    if (!read_settings_body(request, body, sizeof(body), result)) {
+        return result;
+    }
+    const auto root = parse_object(body, request->content_len, 1);
+    const auto *value = cJSON_GetObjectItemCaseSensitive(root.get(), "setpoint_centi_c");
+    int setpoint{};
+    if (!cJSON_IsNull(value) && (!integer(root.get(), "setpoint_centi_c", setpoint) || !valid_heat_setpoint(setpoint))) {
+        return settings_error(request, "400 Bad Request", "invalid_settings");
+    }
+    switch (update_temperature_override(setpoint)) {
+        case OverrideResult::saved: return send_regulation(request);
+        case OverrideResult::schedule_unavailable: return settings_error(request, "409 Conflict", "schedule_unavailable");
+        case OverrideResult::storage_failed: return settings_error(request, "500 Internal Server Error", "settings_storage_failed");
+    }
+    return ESP_FAIL;
+}
+
+bool valid_name(const char *name)
+{
+    const std::string_view text(name);
+    if (text.size() >= sizeof(SatelliteConfig::name)) {
+        return false;
+    }
+    for (std::size_t index = 0; index < text.size();) {
+        const auto lead = static_cast<uint8_t>(text[index++]);
+        if (lead < 32 || lead == 127) {
+            return false;
+        }
+        if (lead < 128) {
+            continue;
+        }
+        const int trailing = lead >= 0xF0 ? 3 : lead >= 0xE0 ? 2 : 1;
+        if (lead < 0xC2 || lead > 0xF4 || index + trailing > text.size()) {
+            return false;
+        }
+        uint32_t codepoint = lead & (0x7F >> (trailing + 1));
+        for (int i = 0; i < trailing; ++i) {
+            const auto byte = static_cast<uint8_t>(text[index++]);
+            if ((byte & 0xC0) != 0x80) {
+                return false;
+            }
+            codepoint = (codepoint << 6) | (byte & 0x3F);
+        }
+        if ((trailing == 2 && codepoint < 0x800) || (trailing == 3 && codepoint < 0x10000) ||
+            (codepoint >= 0xD800 && codepoint <= 0xDFFF) || codepoint > 0x10FFFF) {
+            return false;
+        }
+    }
+    return true;
+}
+
+esp_err_t change_satellite(httpd_req_t *request)
+{
+    if (!from_home_subnet(request)) {
+        return httpd_resp_send_err(request, HTTPD_403_FORBIDDEN, nullptr);
+    }
+    char body[512];
+    esp_err_t result{};
+    if (!read_settings_body(request, body, sizeof(body), result)) {
+        return result;
+    }
+    const auto root = parse_object(body, request->content_len, 4);
+    const auto *id = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root.get(), "node_id"));
+    const auto *name = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root.get(), "name"));
+    const auto *room = cJSON_GetObjectItemCaseSensitive(root.get(), "room");
+    int weight{};
+    if (!id || !name || !valid_name(name) || !cJSON_IsBool(room) ||
+        !integer(root.get(), "weight", weight) || weight < 0 || weight > 100) {
+        return settings_error(request, "400 Bad Request", "invalid_settings");
+    }
+    const auto index = find_satellite(id);
+    if (index < 0) {
+        return settings_error(request, "404 Not Found", "unknown_satellite");
+    }
+    SatelliteConfig config{};
+    config.room = cJSON_IsTrue(room);
+    config.weight = weight;
+    std::strcpy(config.name, name);
+    if (!save_satellite_config(index, config)) {
+        return settings_error(request, "500 Internal Server Error", "settings_storage_failed");
+    }
+    notify_heat_control();
+    return get_telemetry(request);
+}
+
+bool add_record(cJSON *object, const SampleRecord &record)
+{
+    return cJSON_AddStringToObject(object, "node_id", satellite_ids[record.node + 1]) &&
+        cJSON_AddNumberToObject(object, "packet_sequence", record.sequence) &&
+        (record.valid ? cJSON_AddNumberToObject(object, "temperature_centi_c", record.temperature)
+                      : cJSON_AddNullToObject(object, "temperature_centi_c")) &&
+        (record.valid ? cJSON_AddNumberToObject(object, "humidity_centi_pct", record.humidity)
+                      : cJSON_AddNullToObject(object, "humidity_centi_pct"));
+}
+
+bool add_record(cJSON *object, const EventRecord &record)
+{
+    constexpr const char *codes[] = {"RELAY_ON", "RELAY_OFF", "SENSOR_INVALID", "SENSOR_STALE", "NODE_OFFLINE",
+        "SENSOR_RECOVERED", "LOW_TEMPERATURE", "TEMPERATURE_RECOVERED", "CLOCK_SYNC",
+        "NO_CONTROL_TEMPERATURE", "CONTROL_TEMPERATURE_RECOVERED"};
+    const auto status = record.temperature_status;
+    return cJSON_AddStringToObject(object, "code", codes[static_cast<unsigned>(record.code)]) &&
+        cJSON_AddStringToObject(object, "reason", heat_reason_name(static_cast<HeatReason>(record.reason))) &&
+        cJSON_AddStringToObject(object, "temperature_status", reading_status_name(status)) &&
+        (record.node != no_history_node ? cJSON_AddStringToObject(object, "node_id", satellite_ids[record.node + 1])
+                                       : cJSON_AddNullToObject(object, "node_id")) &&
+        ((status == ReadingStatus::fresh || status == ReadingStatus::stale)
+            ? cJSON_AddNumberToObject(object, "temperature_centi_c", record.temperature)
+            : cJSON_AddNullToObject(object, "temperature_centi_c"));
+}
+
+template <typename Record>
+esp_err_t get_history(httpd_req_t *request)
+{
+    if (!from_home_subnet(request)) {
+        return httpd_resp_send_err(request, HTTPD_403_FORBIDDEN, nullptr);
+    }
+    uint64_t from{};
+    if (httpd_req_get_url_query_len(request)) {
+        char query[80]{};
+        char cursor[24]{};
+        if (httpd_req_get_url_query_str(request, query, sizeof(query)) != ESP_OK ||
+            httpd_query_key_value(query, "from", cursor, sizeof(cursor)) != ESP_OK) {
+            return settings_error(request, "400 Bad Request", "invalid_cursor");
+        }
+        const auto end = cursor + std::strlen(cursor);
+        const auto parsed = std::from_chars(cursor, end, from);
+        if (parsed.ec != std::errc{} || parsed.ptr != end) {
+            return settings_error(request, "400 Bad Request", "invalid_cursor");
+        }
+    }
+    Record rows[history_page_size];
+    const auto page = read_history(from, rows);
+    auto *root = cJSON_CreateObject();
+    auto *entries = root ? cJSON_AddArrayToObject(root, "records") : nullptr;
+    bool ready = entries && cJSON_AddNumberToObject(root, "boot_id", history_boot_id()) &&
+        cJSON_AddNumberToObject(root, "oldest", page.oldest) && cJSON_AddNumberToObject(root, "head", page.head) &&
+        cJSON_AddNumberToObject(root, "next", page.first + page.count) &&
+        cJSON_AddNumberToObject(root, "capacity", page.capacity) &&
+        cJSON_AddBoolToObject(root, "gap", from < page.oldest || from > page.head);
+    for (uint32_t index = 0; ready && index < page.count; ++index) {
+        const auto &row = rows[index];
+        auto *entry = cJSON_CreateObject();
+        if (!entry || !cJSON_AddItemToArray(entries, entry)) {
+            cJSON_Delete(entry);
+            ready = false;
+            break;
+        }
+        ready = cJSON_AddNumberToObject(entry, "sequence", page.first + index) &&
+            cJSON_AddNumberToObject(entry, "uptime_s", row.uptime_s) &&
+            (row.utc_s ? cJSON_AddNumberToObject(entry, "utc_s", row.utc_s)
+                       : cJSON_AddNullToObject(entry, "utc_s")) && add_record(entry, row);
+    }
+    return send_json(request, root, ready);
 }
 }
 
@@ -256,6 +592,8 @@ void start_lan_api(esp_netif_t *netif)
     }
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.lru_purge_enable = true;
+    config.max_uri_handlers = 10;
+    config.stack_size = 6144;
     auto result = httpd_start(&server, &config);
     if (result == ESP_OK) {
         const httpd_uri_t routes[] = {
@@ -263,6 +601,12 @@ void start_lan_api(esp_netif_t *netif)
             {.uri = heating_path, .method = HTTP_GET, .handler = heating, .user_ctx = netif},
             {.uri = heating_path, .method = HTTP_PUT, .handler = heating, .user_ctx = netif},
             {.uri = transitions_path, .method = HTTP_GET, .handler = get_heat_transitions, .user_ctx = netif},
+            {.uri = regulation_path, .method = HTTP_GET, .handler = set_regulation, .user_ctx = netif},
+            {.uri = regulation_path, .method = HTTP_PUT, .handler = set_regulation, .user_ctx = netif},
+            {.uri = override_path, .method = HTTP_PUT, .handler = set_override, .user_ctx = netif},
+            {.uri = satellite_path, .method = HTTP_PUT, .handler = change_satellite, .user_ctx = netif},
+            {.uri = history_path, .method = HTTP_GET, .handler = get_history<SampleRecord>, .user_ctx = netif},
+            {.uri = events_path, .method = HTTP_GET, .handler = get_history<EventRecord>, .user_ctx = netif},
         };
         for (const auto &route : routes) {
             result = httpd_register_uri_handler(server, &route);

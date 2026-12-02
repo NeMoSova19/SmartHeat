@@ -15,6 +15,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 from monitor_theme import ERROR, MUTED, SURFACE, WARNING, configure_theme
+from regulation_gui import RegulationWindow
 from telemetry import ControllerError, STATUSES, fetch_heat_transitions, fetch_telemetry, save_heating
 
 
@@ -30,6 +31,8 @@ HEAT_REASONS = {
     "minimum_off": "Минимальная пауза",
     "minimum_on": "Уставка достигнута · Выключение через",
     "below_setpoint": "Температура ниже уставки",
+    "pid_pulse": "Импульс PID",
+    "pid_idle": "Пауза между импульсами PID",
 }
 SETTINGS_FIELDS = ("enabled", "setpoint_centi_c", "hysteresis_centi_c")
 TIMING_FIELDS = (
@@ -69,7 +72,7 @@ def seconds_input(value, label):
 
 
 class HeatingPanel(ttk.Frame):
-    def __init__(self, parent, names, on_save, on_open_log):
+    def __init__(self, parent, names, on_save, on_open_log, on_open_regulation):
         super().__init__(parent, style="Surface.TFrame", padding=(14, 10))
         self.names = names
         self.on_save = on_save
@@ -87,6 +90,7 @@ class HeatingPanel(ttk.Frame):
         actions = ttk.Frame(self, style="Surface.TFrame")
         actions.grid(row=0, column=1, sticky="e")
         ttk.Label(actions, textvariable=self.mode, style="Muted.Surface.TLabel").pack(side="left", padx=(0, 10))
+        ttk.Button(actions, text="Регулятор", command=on_open_regulation).pack(side="left", padx=(0, 6))
         ttk.Button(actions, text="Журнал переключений", command=on_open_log).pack(side="left")
         self.summary = tk.StringVar(value="Ожидание данных")
         ttk.Label(self, textvariable=self.summary, style="Surface.TLabel").grid(
@@ -184,12 +188,12 @@ class HeatingPanel(ttk.Frame):
             automatic = heating.get("mode") == "relay_auto"
             self.mode.set("Стенд с реле" if automatic else "Симуляция")
             node_id = heating.get("node_id")
-            name = self.names.get(node_id, node_id) if node_id else "Датчик не назначен"
+            name = self.names.get(node_id, node_id) if node_id else "Температура комнат"
             requested = "ВКЛ" if heating.get("requested") else "ВЫКЛ"
             relay = ""
             if automatic:
                 relay = "  ·  Команда реле " + ("ВКЛ" if heating.get("relay_commanded") else "ВЫКЛ")
-            setpoint = format_value(heating.get("setpoint_centi_c"), 100, 2)
+            setpoint = format_value(heating.get("effective_setpoint_centi_c", heating.get("setpoint_centi_c")), 100, 2)
             self.summary.set(f"{name}  ·  Уставка {setpoint} °C  ·  Запрос {requested}{relay}")
             code = heating.get("reason", "")
             reason = HEAT_REASONS.get(code, code)
@@ -202,7 +206,7 @@ class HeatingPanel(ttk.Frame):
                 reason += f" · Пауза после запуска ({(startup_remaining + 999) // 1000} с)"
             style = "Warning" if code in {"stale", "sensor_error"} else "Muted"
             self.reason.configure(text=reason, style=f"{style}.Surface.TLabel")
-            writable = node_id and all(key in heating for key in SETTINGS_FIELDS) and heating["setpoint_centi_c"] is not None
+            writable = all(key in heating for key in SETTINGS_FIELDS) and heating["setpoint_centi_c"] is not None
             previous = self.applied
             self.applied = {key: heating[key] for key in SETTINGS_FIELDS} if writable else None
             if writable and all(key in heating for key in self.timing_values):
@@ -356,12 +360,15 @@ class Monitor:
         self.window = window
         self.controller = controller
         self.names = names
+        self.shortcut_names = dict(names)
         self.responses = SimpleQueue()
         self.pending = None
         self.in_flight = False
         self.next_poll = 0
         self.names_rows = dict(names)
         self.transition_window = None
+        self.regulation_window = None
+        self.satellites = []
 
         window.title("SmartHeat · Монитор датчиков")
         window.geometry("1030x740")
@@ -403,7 +410,7 @@ class Monitor:
         self.sensor_id.grid(row=0, column=0, sticky="e", padx=(0, 4))
         self.table.bind("<<TreeviewSelect>>", self.show_sensor_id)
 
-        self.heating = HeatingPanel(panel, names, self.queue_save, self.open_transitions)
+        self.heating = HeatingPanel(panel, names, self.queue_save, self.open_transitions, self.open_regulation)
         self.heating.grid(row=2, column=0, sticky="ew", pady=(0, 10))
         self.chart = chart_type(panel, history, names)
         self.chart.grid(row=3, column=0, sticky="nsew")
@@ -420,8 +427,19 @@ class Monitor:
         else:
             self.transition_window.lift()
 
+    def open_regulation(self):
+        if self.regulation_window is None or not self.regulation_window.winfo_exists():
+            self.regulation_window = RegulationWindow(self.window, self.controller, self.satellites, self.names)
+        else:
+            self.regulation_window.lift()
+
     def update_rows(self, sensors, waiting=False):
         if sensors is not None:
+            self.satellites = sensors
+            for sensor in sensors:
+                node_id, name = sensor["node_id"].upper(), sensor.get("name")
+                if name:
+                    self.names[node_id] = self.shortcut_names.get(node_id, node_id) if name == node_id else name
             self.names_rows = {s["node_id"].upper(): self.names.get(s["node_id"].upper(), s["node_id"])
                                for s in sensors}
         rows = {}
@@ -489,6 +507,8 @@ class Monitor:
         else:
             stamp = datetime.fromtimestamp(observed_ms / 1000).strftime("%H:%M:%S")
             status = f"Обновлено в {stamp}" if data["satellites"] else "Нет зарегистрированных спутников"
+            if data.get("clock", {}).get("time_valid") is False:
+                status += " · Часы ESP32 не синхронизированы"
             self.connection.configure(text=f"{self.controller} · {status}", style="Good.TLabel")
         self.update_rows(data["satellites"] if data is not None else None)
         self.heating.update_heating(data.get("heating") if data is not None else None)

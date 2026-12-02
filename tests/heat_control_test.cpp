@@ -1,5 +1,7 @@
 #include "heat_control.h"
 #include "heat_log.h"
+#include "history.h"
+#include "regulation.h"
 
 namespace {
 constexpr int64_t second = 1'000'000;
@@ -161,6 +163,88 @@ static_assert(test_hysteresis());
 static_assert(test_stale_and_recovery());
 static_assert(test_disable_and_sensor_error());
 static_assert(test_transition_log());
+
+bool test_pid_pulses(double duty)
+{
+    PidState pid;
+    pid.duty = duty;
+    HeatState heat;
+    const HeatSettings settings{true, 2300, 0, {0, 180, 180}};
+    int requested{};
+    int since{};
+    bool previous{};
+    constexpr int duration = 600 * 200;
+    for (int elapsed = 1; elapsed <= duration; ++elapsed) {
+        const auto now = elapsed * second;
+        const bool blocked = !previous && heat.last_off_us >= 0 && now - heat.last_off_us < 180 * second;
+        const auto pulse = pid.request(600, 180, 180, now, blocked);
+        const auto output = evaluate_heat(heat, sample(now), settings, now, &pulse).requested;
+        if (output != previous) {
+            if (since && elapsed - since < 180) {
+                return false;
+            }
+            previous = output;
+            since = elapsed;
+        }
+        requested += output;
+    }
+    const auto actual = static_cast<double>(requested) / duration;
+    return actual > duty - 0.01 && actual < duty + 0.01;
 }
 
-int main() {}
+bool test_pid_feedback()
+{
+    PidState pid;
+    Regulation params{};
+    params.ki_micro = 10'000;
+    params.kd_milli = 1000;
+    pid.update(params, 2400, 2300, second, false);
+    if (pid.duty != 0.25) {
+        return false;
+    }
+    pid.update(params, 2400, 2300, 31 * second, true);
+    if (pid.integral != 0) {
+        return false;
+    }
+    pid.update(params, 2400, 2300, 61 * second, false);
+    if (pid.duty < 0.54 || pid.duty > 0.56) {
+        return false;
+    }
+    HeatState heat;
+    const HeatSettings settings{true, 2300, 0, {0, 0, 3600}};
+    const bool pulse = true;
+    if (!evaluate_heat(heat, sample(second), settings, second, &pulse).requested) {
+        return false;
+    }
+    const auto stopped = evaluate_heat(heat, sample(second), settings, 92 * second, &pulse);
+    return !stopped.requested && stopped.reason == HeatReason::stale;
+}
+
+bool test_schedule_and_ring()
+{
+    Regulation settings{};
+    settings.utc_offset_min = 180;
+    const auto day = schedule_period(settings, 4 * 3600);
+    const auto night = schedule_period(settings, 20 * 3600);
+    settings.day_start_min = 23 * 60;
+    settings.night_start_min = 7 * 60;
+    const auto across_midnight = schedule_period(settings, 22 * 3600);
+    SampleRecord data[3]{};
+    RecordRing<SampleRecord> ring{data, 3};
+    for (uint32_t sequence = 0; sequence < 5; ++sequence) {
+        SampleRecord entry{};
+        entry.uptime_s = sequence;
+        ring.append(entry);
+    }
+    return day.day && day.next_utc_s == 20 * 3600 && !night.day && night.next_utc_s == 28 * 3600 &&
+           across_midnight.day && across_midnight.next_utc_s == 28 * 3600 &&
+           ring.oldest() == 2 && ring.next == 5 && data[2].uptime_s == 2 && data[1].uptime_s == 4;
+}
+}
+
+int main()
+{
+    return test_pid_feedback() && test_schedule_and_ring() &&
+           test_pid_pulses(0.05) && test_pid_pulses(0.20) && test_pid_pulses(0.60) &&
+           test_pid_pulses(0.95) && test_pid_pulses(1.0) ? 0 : 1;
+}

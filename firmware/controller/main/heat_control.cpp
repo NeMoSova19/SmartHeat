@@ -1,5 +1,5 @@
+#include <cstring>
 #include <iterator>
-#include <string_view>
 
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -13,7 +13,11 @@
 
 #include "heat_control.h"
 #include "heat_log.h"
+#include "history.h"
 #include "local_config.h"
+#include "network_time.h"
+#include "regulation.h"
+#include "settings_store.h"
 
 namespace {
 constexpr char tag[] = "heat_control";
@@ -34,11 +38,21 @@ constexpr auto relay_pin = GPIO_NUM_21;
     false;
 #endif
 TaskHandle_t control_task{};
-std::size_t room_index{};
+constexpr int room_count = std::size(satellite_ids) - 1;
 StaticSemaphore_t control_mutex_storage{};
 SemaphoreHandle_t control_mutex{};
 HeatState state{};
 HeatTransitionLog transitions;
+PidState pid;
+RegulationSnapshot regulation;
+bool observed_feedback{};
+bool feedback_available{};
+uint32_t previous_sources{};
+int previous_coldest{-1};
+struct StoredRegulation {
+    RegulationSnapshot snapshot{};
+    char selected_node[18]{};
+};
 bool settings_stored{};
 HeatSnapshot current{
     {!automatic_relay && heat_room_node_id[0] != '\0', heat_setpoint_centi_c, 0},
@@ -122,16 +136,121 @@ bool save_settings(const HeatSettings &settings)
     return true;
 }
 
+int node_index(const char *node_id)
+{
+    for (int index = 0; index < room_count; ++index) {
+        if (std::strcmp(satellite_ids[index + 1], node_id) == 0) {
+            return index;
+        }
+    }
+    return -1;
+}
+
+bool save_regulation(const RegulationSnapshot &snapshot)
+{
+    StoredRegulation record{snapshot};
+    if (snapshot.settings.room_index >= 0) {
+        std::strcpy(record.selected_node, satellite_ids[snapshot.settings.room_index + 1]);
+    }
+    return write_setting(nvs_namespace, "regulation_v1", record);
+}
+
+struct Feedback {
+    SatelliteReading reading{};
+    int node{-1};
+    uint32_t sources{};
+};
+
+Feedback control_feedback(const Regulation &settings, int64_t now_us)
+{
+    Feedback result{};
+    if (settings.strategy == RoomStrategy::single_room) {
+        const auto index = settings.room_index;
+        if (index >= 0 && satellite_config(index).room) {
+            result = {satellite_reading(index), index, uint32_t{1} << (index % 32)};
+        }
+        return result;
+    }
+    int sum{};
+    int total_weight{};
+    for (int index = 0; index < room_count; ++index) {
+        const auto config = satellite_config(index);
+        if (!config.room || (settings.strategy == RoomStrategy::weighted_average && config.weight == 0)) {
+            continue;
+        }
+        const auto reading = satellite_reading(index);
+        if (reading_status(reading, now_us) != ReadingStatus::fresh) {
+            continue;
+        }
+        if (!result.sources || reading.temperature_centi_c < result.reading.temperature_centi_c) {
+            result.reading = reading;
+            result.node = index;
+        }
+        result.sources |= uint32_t{1} << (index % 32);
+        sum += config.weight * reading.temperature_centi_c;
+        total_weight += config.weight;
+    }
+    if (settings.strategy == RoomStrategy::weighted_average && total_weight) {
+        result.reading = {now_us, 0, (sum + (sum >= 0 ? total_weight / 2 : -total_weight / 2)) / total_weight, 0, true};
+        result.node = -1;
+    }
+    return result;
+}
+
+int scheduled_setpoint(int base, int64_t utc_s)
+{
+    const auto &settings = regulation.settings;
+    current.profile = settings.schedule ? "waiting_for_time" : "manual";
+    if (settings.schedule && utc_s) {
+        const auto period = schedule_period(settings, utc_s);
+        current.profile = period.day ? "day" : "night";
+        if (regulation.override_until_utc_s && utc_s >= regulation.override_until_utc_s) {
+            regulation.override_until_utc_s = 0;
+            if (!save_regulation(regulation)) {
+                ESP_LOGW(tag, "Could not clear expired temperature override");
+            }
+        }
+        if (regulation.override_until_utc_s) {
+            return regulation.override_centi_c;
+        }
+        return period.day ? settings.day_centi_c : settings.night_centi_c;
+    }
+    return base;
+}
+
 // Вызывается под мьютексом, чтобы команда реле и снимок API менялись вместе.
 void refresh_control()
 {
-    if (heat_room_node_id[0] == '\0') {
-        return;
-    }
     const auto previous = current.decision;
-    const auto reading = satellite_reading(room_index);
     const auto now_us = esp_timer_get_time();
-    const auto next = evaluate_heat(state, reading, current.settings, now_us);
+    const auto &params = regulation.settings;
+    const auto feedback = control_feedback(params, now_us);
+    const auto &reading = feedback.reading;
+    const bool fresh = reading_status(reading, now_us) == ReadingStatus::fresh;
+    auto settings = current.settings;
+    settings.setpoint_centi_c = scheduled_setpoint(settings.setpoint_centi_c, current_utc_s());
+    const bool configured = room_count > 0 && valid_heat_setpoint(settings.setpoint_centi_c);
+    settings.enabled = settings.enabled && configured;
+    bool pulse{};
+    if (params.pid && settings.enabled && fresh) {
+        if (feedback.sources != previous_sources || feedback.node != previous_coldest) {
+            pid = {};
+        }
+        const bool blocked = now_us < state.startup_until_us ||
+            (!previous.requested && state.last_off_us >= 0 &&
+             now_us < state.last_off_us + settings.timings.minimum_off_s * heat_second_us);
+        pid.update(params, settings.setpoint_centi_c, reading.temperature_centi_c, now_us,
+                   blocked || previous.reason == HeatReason::minimum_on);
+        pulse = pid.request(params.window_s, settings.timings.minimum_on_s, settings.timings.minimum_off_s, now_us, blocked);
+    } else {
+        pid = {};
+    }
+    previous_sources = feedback.sources;
+    previous_coldest = feedback.node;
+    auto next = evaluate_heat(state, reading, settings, now_us, params.pid ? &pulse : nullptr);
+    if (!configured) {
+        next.reason = HeatReason::unconfigured;
+    }
 #if SMARTHEAT_RELAY_AUTO
     if (current.relay_commanded != next.requested) {
         ESP_ERROR_CHECK(gpio_set_level(relay_pin, next.requested));
@@ -139,7 +258,25 @@ void refresh_control()
     }
 #endif
     current.decision = next;
+    current.effective_setpoint = settings.setpoint_centi_c;
+    current.feedback = reading;
+    current.node_id = feedback.node >= 0 ? satellite_ids[feedback.node + 1] : nullptr;
+    current.requested_permille = params.pid ? static_cast<int>(pid.duty * 1000 + 0.5) : next.requested * 1000;
+    current.override_until_utc_s = regulation.override_until_utc_s;
     transitions.record(previous, next, reading, now_us);
+    const auto node = feedback.node >= 0 ? static_cast<uint8_t>(feedback.node) : no_history_node;
+    if (previous.requested != next.requested) {
+        record_event(next.requested ? EventCode::relay_on : EventCode::relay_off, node,
+                     static_cast<uint8_t>(next.reason), reading, now_us);
+    }
+    if (configured && (feedback_available != fresh || (!observed_feedback && settings.enabled))) {
+        if (fresh || settings.enabled) {
+            record_event(fresh ? EventCode::control_temperature_recovered : EventCode::no_control_temperature,
+                         node, static_cast<uint8_t>(next.reason), reading, now_us);
+        }
+        observed_feedback = true;
+        feedback_available = fresh;
+    }
     if (previous.reason != next.reason || previous.requested != next.requested) {
         ESP_LOGI(tag, "mode=%s requested=%s reason=%s",
                  heat_mode_name(), next.requested ? "ON" : "OFF", heat_reason_name(next.reason));
@@ -152,6 +289,7 @@ void run_control(void *)
         xSemaphoreTake(control_mutex, portMAX_DELAY);
         refresh_control();
         xSemaphoreGive(control_mutex);
+        check_sensor_events();
         // Ошибка и новый замер будят задачу, таймаут проверяет возраст даже без пакетов.
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
     }
@@ -172,6 +310,8 @@ const char *heat_reason_name(HeatReason reason)
         case HeatReason::minimum_off: return "minimum_off";
         case HeatReason::minimum_on: return "minimum_on";
         case HeatReason::below_setpoint: return "below_setpoint";
+        case HeatReason::pid_pulse: return "pid_pulse";
+        case HeatReason::pid_idle: return "pid_idle";
     }
     return "unconfigured";
 }
@@ -184,9 +324,61 @@ const char *heat_mode_name()
 HeatSnapshot heat_snapshot()
 {
     xSemaphoreTake(control_mutex, portMAX_DELAY);
-    const auto snapshot = current;
+    auto snapshot = current;
+    const auto now_ms = esp_timer_get_time() / 1000;
+    snapshot.duty_interval_ms = std::min<int64_t>(now_ms, regulation.settings.window_s * 1000LL);
+    snapshot.applied_permille = transitions.duty_permille(now_ms - snapshot.duty_interval_ms, now_ms);
     xSemaphoreGive(control_mutex);
     return snapshot;
+}
+
+RegulationSnapshot regulation_snapshot()
+{
+    xSemaphoreTake(control_mutex, portMAX_DELAY);
+    const auto snapshot = regulation;
+    xSemaphoreGive(control_mutex);
+    return snapshot;
+}
+
+bool update_regulation(const Regulation &settings)
+{
+    xSemaphoreTake(control_mutex, portMAX_DELAY);
+    auto next = regulation;
+    const auto &previous = regulation.settings;
+    if (!settings.schedule || previous.day_start_min != settings.day_start_min ||
+        previous.night_start_min != settings.night_start_min || previous.utc_offset_min != settings.utc_offset_min) {
+        next.override_until_utc_s = 0;
+    }
+    next.settings = settings;
+    const bool saved = save_regulation(next);
+    if (saved) {
+        regulation = next;
+        pid = {};
+        refresh_control();
+    }
+    xSemaphoreGive(control_mutex);
+    return saved;
+}
+
+OverrideResult update_temperature_override(int centi_c)
+{
+    xSemaphoreTake(control_mutex, portMAX_DELAY);
+    auto next = regulation;
+    const auto utc_s = current_utc_s();
+    auto result = OverrideResult::schedule_unavailable;
+    if (!centi_c || (utc_s && next.settings.schedule)) {
+        next.override_centi_c = centi_c;
+        next.override_until_utc_s = centi_c ? schedule_period(next.settings, utc_s).next_utc_s : 0;
+        if (save_regulation(next)) {
+            regulation = next;
+            refresh_control();
+            result = OverrideResult::saved;
+        } else {
+            result = OverrideResult::storage_failed;
+        }
+    }
+    xSemaphoreGive(control_mutex);
+    return result;
 }
 
 int64_t read_heat_transitions(HeatTransitionLog &log)
@@ -219,9 +411,9 @@ bool update_heat_settings(const HeatSettingsUpdate &update, HeatSnapshot &snapsh
     return saved;
 }
 
-void notify_heat_control(std::size_t index)
+void notify_heat_control()
 {
-    if (control_task && index == room_index) {
+    if (control_task) {
         xTaskNotifyGive(control_task);
     }
 }
@@ -237,19 +429,22 @@ void start_heat_control()
     ESP_ERROR_CHECK(gpio_config(&config));
 #endif
     load_settings();
+    regulation.settings.room_index = node_index(heat_room_node_id);
+    StoredRegulation stored{};
+    if (read_setting(nvs_namespace, "regulation_v1", stored) && stored.selected_node[17] == '\0') {
+        stored.snapshot.settings.room_index = node_index(stored.selected_node);
+        if (valid_regulation(stored.snapshot.settings, room_count) &&
+            (!stored.snapshot.override_until_utc_s || valid_heat_setpoint(stored.snapshot.override_centi_c))) {
+            regulation = stored.snapshot;
+        }
+    }
     if (automatic_relay) {
         state.startup_until_us = esp_timer_get_time() + current.settings.timings.startup_delay_s * heat_second_us;
     }
     control_mutex = xSemaphoreCreateMutexStatic(&control_mutex_storage);
     configASSERT(control_mutex);
-    for (std::size_t i = 1; i < std::size(satellite_ids); ++i) {
-        if (std::string_view(satellite_ids[i]) == heat_room_node_id) {
-            room_index = i - 1;
-            refresh_control();
-            if (xTaskCreate(run_control, "heat_control", 3072, nullptr, 5, &control_task) != pdPASS) {
-                ESP_ERROR_CHECK(ESP_ERR_NO_MEM);
-            }
-            return;
-        }
+    refresh_control();
+    if (xTaskCreate(run_control, "heat_control", 4096, nullptr, 5, &control_task) != pdPASS) {
+        ESP_ERROR_CHECK(ESP_ERR_NO_MEM);
     }
 }
