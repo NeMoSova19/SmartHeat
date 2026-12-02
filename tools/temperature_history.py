@@ -15,6 +15,7 @@ from tkinter import ttk
 from matplotlib import dates, ticker
 from matplotlib.backend_bases import MouseButton
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+from matplotlib.collections import LineCollection
 from matplotlib.figure import Figure
 
 from monitor_theme import ACCENT, CONTROL, EDGE, ERROR, MUTED, SURFACE, TEXT
@@ -221,15 +222,22 @@ class TemperatureHistory:
             ORDER BY occurred_ms, boot_id, sequence
         """, (controller, start_ms, end_ms)).fetchall()
 
-    def series(self, node_ids, start_ms, end_ms, metric="temperature"):
+    def series(self, node_ids, start_ms, end_ms, metric="temperature", *, chart_padding_ms=None):
         column = METRICS[metric][2]
+        start, end = ":start", ":end"
+        if chart_padding_ms is not None:
+            # Опорные замеры по обе стороны окна нужны при прокрутке внутри пропуска.
+            start = f"""COALESCE((SELECT MAX(received_ms) FROM temperatures
+                WHERE node_id = :node AND received_ms < :start AND {column} IS NOT NULL), :start) - :padding"""
+            end = f"""COALESCE((SELECT MIN(received_ms) FROM temperatures
+                WHERE node_id = :node AND received_ms > :end AND {column} IS NOT NULL), :end)"""
         return {
             node_id: self.connection.execute(f"""
                 SELECT received_ms, {column}
-                FROM temperatures WHERE node_id = ? AND received_ms BETWEEN ? AND ?
+                FROM temperatures WHERE node_id = :node AND received_ms BETWEEN {start} AND {end}
                     AND {column} IS NOT NULL
                 ORDER BY received_ms
-            """, (node_id, start_ms, end_ms)).fetchall()
+            """, {"node": node_id, "start": start_ms, "end": end_ms, "padding": chart_padding_ms}).fetchall()
             for node_id in node_ids
         }
 
@@ -561,8 +569,8 @@ class TemperatureChart(ttk.Frame):
             self.visible_end_ms = end_ms
             start_ms = end_ms - duration
             if self.history is not None:
-                series_start = max(start_ms - pre_roll_ms, oldest) if oldest is not None else start_ms
-                series = self.history.series(self.node_ids, series_start, end_ms, self.metric)
+                series = self.history.series(self.node_ids, start_ms, end_ms, self.metric,
+                                             chart_padding_ms=pre_roll_ms)
                 events = self.history.relay_events(self.controller, start_ms, end_ms)
         except sqlite3.Error:
             self.status.set("Не удалось прочитать историю")
@@ -582,7 +590,8 @@ class TemperatureChart(ttk.Frame):
         for spine in axes.spines.values():
             spine.set_visible(False)
         axes.set_xlim(self.date_number(start_ms), self.date_number(end_ms))
-        have_samples = any(points and points[-1][0] >= start_ms for points in series.values())
+        have_samples = any(points and points[0][0] <= end_ms and points[-1][0] >= start_ms
+                           for points in series.values())
         if not have_samples:
             message = "История недоступна" if self.history is None else "За этот период пока нет измерений"
             axes.text(0.5, 0.5, message, ha="center", va="center", color=MUTED, transform=axes.transAxes)
@@ -598,14 +607,16 @@ class TemperatureChart(ttk.Frame):
         for index, (node_id, points) in enumerate(series.items()):
             color = COLORS[index % len(COLORS)]
             name = self.names.get(node_id, node_id)
-            visible_points = [(stamp, value) for stamp, value in points if stamp >= start_ms]
+            first = bisect_left(points, start_ms, key=lambda point: point[0])
+            visible_points = points[max(0, first - 1):]
             self.draw_series((node_id, "raw"), visible_points, name, color, "-", "•", legend, values)
             for method, (label, _, linestyle, glyph) in SMOOTHING.items():
                 key = (node_id, method)
                 if key in active_smoothing:
                     minutes, window_ms = active_smoothing[key]
                     duration_text = format(minutes, "f").replace(".", ",")
-                    smoothed = list(smooth_points(points, window_ms, method, start_ms))
+                    smoothing_start = visible_points[0][0] if visible_points else start_ms
+                    smoothed = list(smooth_points(points, window_ms, method, smoothing_start))
                     self.draw_series(key, smoothed, f"{name} · {label} {duration_text} мин",
                                      color, linestyle, glyph, legend, values)
 
@@ -636,21 +647,37 @@ class TemperatureChart(ttk.Frame):
         legend.append((key, label, color, glyph))
         if key in self.hidden or not points:
             return
-        timestamps, measurements = [], []
+        timestamps, measurements, gaps = [], [], []
+        hover_times, hover_points = [], []
+        left, right = self.axes.get_xlim()
         previous = None
         for stamp, value in points:
             number = self.date_number(stamp)
-            if previous is not None and stamp - previous > MAX_GAP_MS:
-                timestamps.append(number)
-                measurements.append(math.nan)
+            measurement = value / 100
+            if previous is not None:
+                previous_stamp, previous_number, previous_value = previous
+                if stamp - previous_stamp > MAX_GAP_MS:
+                    gaps.append(((previous_number, previous_value), (number, measurement)))
+                    timestamps.append(number)
+                    measurements.append(math.nan)
+                for boundary in (left, right):
+                    if previous_number < boundary < number:
+                        ratio = (boundary - previous_number) / (number - previous_number)
+                        values.append(previous_value + ratio * (measurement - previous_value))
+            if left <= number <= right:
+                values.append(measurement)
+                hover_times.append(number)
+                hover_points.append((stamp, value))
             timestamps.append(number)
-            measurements.append(value / 100)
-            previous = stamp
+            measurements.append(measurement)
+            previous = (stamp, number, measurement)
         raw = key[1] == "raw"
         self.axes.plot(timestamps, measurements, color=color, linestyle=linestyle, marker="." if raw else None,
                        linewidth=1.25 if raw else 2.1, alpha=0.7 if raw else 1.0, markersize=4, label=label)
-        values.extend(value / 100 for _, value in points)
-        self.visible_series[key] = ([self.date_number(stamp) for stamp, _ in points], points, label)
+        if gaps:
+            self.axes.add_collection(LineCollection(gaps, colors=color, linestyles=(0, (3, 3)),
+                                                    linewidths=1.0 if raw else 1.5, alpha=0.45), autolim=False)
+        self.visible_series[key] = (hover_times, hover_points, label)
 
     def update_legend(self, entries):
         if entries != self.legend_entries:

@@ -2,10 +2,13 @@ import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
+from matplotlib.figure import Figure
+
 from telemetry import fetch_event_history, fetch_sample_history
-from temperature_history import MINUTE_MS, TemperatureHistory, smooth_points
+from temperature_history import MINUTE_MS, TemperatureChart, TemperatureHistory, smooth_points
 
 
 NODE = "50:F8:AD:00:00:01"
@@ -141,6 +144,28 @@ class TemperatureHistoryTest(unittest.TestCase):
         self.assertEqual(reopened.series([NODE], 0, cutoff_ms + MINUTE_MS, "humidity")[NODE], [])
         relay = reopened.relay_events("esp", 0, cutoff_ms + MINUTE_MS)
         self.assertEqual([row[0] for row in relay], [cutoff_ms, cutoff_ms + 30_000])
+
+    def test_plot_interpolates_between_humidity_samples_outside_view(self):
+        rows = [
+            {**sample(0, 0, BASE_UTC_S), "humidity_centi_pct": 3300},
+            sample(1, 60, BASE_UTC_S + 60),
+            {**sample(2, 300, BASE_UTC_S + 300), "humidity_centi_pct": 4300},
+        ]
+        self.history.import_page("esp", None, page(1, 0, 0, 3, rows), None)
+        start, end = (BASE_UTC_S + 120) * 1000, (BASE_UTC_S + 180) * 1000
+        self.assertEqual(self.history.series([NODE], start, end, "humidity")[NODE], [])
+        points = self.history.series([NODE], start, end, "humidity", chart_padding_ms=0)[NODE]
+        self.assertEqual(points, [(BASE_UTC_S * 1000, 3300), ((BASE_UTC_S + 300) * 1000, 4300)])
+
+        axes = Figure().add_subplot()
+        axes.set_xlim(start, end)
+        chart = SimpleNamespace(axes=axes, hidden=set(), visible_series={}, date_number=lambda stamp: stamp)
+        key, values = (NODE, "raw"), []
+        TemperatureChart.draw_series(chart, key, points, "Датчик", "green", "-", "•", [], values)
+        self.assertEqual(axes.collections[0].get_segments()[0].tolist(),
+                         [[BASE_UTC_S * 1000, 33], [(BASE_UTC_S + 300) * 1000, 43]])
+        self.assertEqual(values, [37, 39])
+        self.assertEqual(chart.visible_series[key][1], [])
 
     def test_smoothing_uses_time_windows_and_restarts_after_gap(self):
         points = [(0, 2100), (30_000, 2500), (90_000, 2200), (150_000, 2300), (250_000, 1900)]
