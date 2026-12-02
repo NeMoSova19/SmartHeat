@@ -33,7 +33,7 @@ struct HeatDecision {
 
 struct HeatState {
     HeatDecision decision{};
-    int64_t off_since_us{};
+    int64_t minimum_off_until_us{};
 };
 
 struct HeatSnapshot {
@@ -65,7 +65,7 @@ constexpr HeatDecision evaluate_heat(HeatState &state, const SatelliteReading &r
                 } else if (!state.decision.requested &&
                            reading.temperature_centi_c > settings.setpoint_centi_c - settings.hysteresis_centi_c) {
                     next.reason = HeatReason::hysteresis;
-                } else if (!state.decision.requested && now_us - state.off_since_us < heat_minimum_off_us) {
+                } else if (now_us < state.minimum_off_until_us) {
                     next.reason = HeatReason::minimum_off;
                 } else {
                     next = {true, HeatReason::below_setpoint};
@@ -74,9 +74,9 @@ constexpr HeatDecision evaluate_heat(HeatState &state, const SatelliteReading &r
         }
     }
     if (state.decision.requested && !next.requested) {
-        state.off_since_us = now_us;
+        state.minimum_off_until_us = now_us + heat_minimum_off_us;
     }
-    const auto remaining_us = heat_minimum_off_us - (now_us - state.off_since_us);
+    const auto remaining_us = state.minimum_off_until_us - now_us;
     if (!next.requested && remaining_us > 0) {
         next.minimum_off_remaining_ms = (remaining_us + 999) / 1000;
     }

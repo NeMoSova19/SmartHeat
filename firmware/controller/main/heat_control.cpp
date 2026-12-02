@@ -122,6 +122,8 @@ void start_heat_control()
     config.mode = GPIO_MODE_OUTPUT;
     config.pull_down_en = GPIO_PULLDOWN_ENABLE;
     ESP_ERROR_CHECK(gpio_config(&config));
+    // После сброса неизвестно, когда завершился предыдущий физический запрос.
+    state.minimum_off_until_us = esp_timer_get_time() + heat_minimum_off_us;
 #endif
     control_mutex = xSemaphoreCreateMutexStatic(&control_mutex_storage);
     configASSERT(control_mutex);

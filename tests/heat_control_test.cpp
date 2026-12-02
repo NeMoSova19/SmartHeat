@@ -9,9 +9,22 @@ constexpr SatelliteReading sample(int64_t now, int temperature = 2300, bool ok =
     return {now, 1, temperature, 4500, ok};
 }
 
-constexpr bool test_startup()
+constexpr bool test_first_request_after_saving()
 {
     HeatState state{};
+    const auto stopped = evaluate_heat(state, sample(second), {false, 2400, 0}, second);
+    const auto satisfied = evaluate_heat(state, sample(2 * second), {true, 2200, 0}, 2 * second);
+    if (stopped.minimum_off_remaining_ms != 0 || satisfied.minimum_off_remaining_ms != 0) {
+        return false;
+    }
+    const auto first = evaluate_heat(state, sample(3 * second), settings, 3 * second);
+    return first.requested && first.reason == HeatReason::below_setpoint && first.minimum_off_remaining_ms == 0;
+}
+
+constexpr bool test_startup_pause()
+{
+    HeatState state{};
+    state.minimum_off_until_us = heat_minimum_off_us;
     if (evaluate_heat(state, {}, settings, second).reason != HeatReason::waiting_for_sample) {
         return false;
     }
@@ -74,7 +87,7 @@ constexpr bool test_disable_and_sensor_error()
     const auto disabled = evaluate_heat(state, sample(now + second), {false, 2350, 30}, now + second);
     const auto reenabled = evaluate_heat(state, sample(now + 2 * second), settings, now + 2 * second);
     if (disabled.requested || disabled.reason != HeatReason::disabled || reenabled.requested ||
-        reenabled.reason != HeatReason::minimum_off) {
+        reenabled.reason != HeatReason::minimum_off || reenabled.minimum_off_remaining_ms != 179'000) {
         return false;
     }
     const auto later = now + 190 * second;
@@ -86,7 +99,8 @@ constexpr bool test_disable_and_sensor_error()
            error.minimum_off_remaining_ms == 180'000;
 }
 
-static_assert(test_startup());
+static_assert(test_first_request_after_saving());
+static_assert(test_startup_pause());
 static_assert(test_hysteresis());
 static_assert(test_stale_and_recovery());
 static_assert(test_disable_and_sensor_error());
