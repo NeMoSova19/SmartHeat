@@ -43,6 +43,13 @@ class TemperatureHistory:
                 PRIMARY KEY (node_id, received_ms)
             )
         """)
+        self.connection.execute("""
+            CREATE TABLE IF NOT EXISTS sample_history_cursors (
+                controller TEXT PRIMARY KEY,
+                boot_id INTEGER NOT NULL,
+                next_sequence INTEGER NOT NULL
+            )
+        """)
 
     def record(self, sensors, observed_ms):
         samples = [
@@ -53,17 +60,57 @@ class TemperatureHistory:
         if not samples:
             return False
         with self.connection:
-            cursor = self.connection.executemany("""
-                INSERT OR IGNORE INTO temperatures
-                SELECT :node_id, :received_ms, :sequence, :temperature
-                WHERE NOT EXISTS (
-                    SELECT 1 FROM temperatures
-                    WHERE node_id = :node_id AND sequence = :sequence
-                      AND received_ms BETWEEN :received_ms - 3000 AND :received_ms + 3000
-                )
-            """, [dict(zip(("node_id", "received_ms", "sequence", "temperature"), sample))
-                  for sample in samples])
+            return self._insert_samples(samples)
+
+    def _insert_samples(self, samples):
+        cursor = self.connection.executemany("""
+            INSERT OR IGNORE INTO temperatures
+            SELECT :node_id, :received_ms, :sequence, :temperature
+            WHERE NOT EXISTS (
+                SELECT 1 FROM temperatures
+                WHERE node_id = :node_id AND sequence = :sequence
+                  AND received_ms BETWEEN :received_ms - 3000 AND :received_ms + 3000
+            )
+        """, [dict(zip(("node_id", "received_ms", "sequence", "temperature"), sample))
+              for sample in samples])
         return cursor.rowcount > 0
+
+    def controller_cursor(self, controller):
+        return self.connection.execute("""
+            SELECT boot_id, next_sequence FROM sample_history_cursors WHERE controller = ?
+        """, (controller,)).fetchone()
+
+    def import_page(self, controller, cursor, page, boot_ms):
+        rows = page["records"]
+        start = page["next"] - len(rows)
+        position = cursor[1] if cursor is not None and cursor[0] == page["boot_id"] else 0
+        if not (0 <= page["oldest"] <= start <= page["next"] <= page["head"] and
+                start == min(max(position, page["oldest"]), page["head"]) and
+                (rows or page["next"] == page["head"]) and
+                all(row["sequence"] == start + index for index, row in enumerate(rows))):
+            raise ValueError("invalid sample history page")
+        samples = [
+            (row["node_id"].upper(),
+             row["utc_s"] * 1000 if row["utc_s"] is not None else boot_ms + row["uptime_s"] * 1000,
+             row["packet_sequence"], row["temperature_centi_c"])
+            for row in rows if row["temperature_centi_c"] is not None
+        ]
+        next_cursor = (page["boot_id"], page["next"])
+        if next_cursor == cursor:
+            return False
+        with self.connection:
+            # Второе окно могло сохранить ту же страницу, пока шёл запрос.
+            self.connection.execute("""
+                INSERT OR IGNORE INTO sample_history_cursors VALUES (?, ?, ?)
+            """, (controller, -1, 0))
+            existing = self.controller_cursor(controller)
+            if existing != (cursor if cursor is not None else (-1, 0)):
+                return False
+            changed = self._insert_samples(samples)
+            self.connection.execute("""
+                UPDATE sample_history_cursors SET boot_id = ?, next_sequence = ? WHERE controller = ?
+            """, (*next_cursor, controller))
+        return changed
 
     def series(self, node_ids, start_ms, end_ms):
         return {
@@ -118,7 +165,10 @@ class TemperatureChart(ttk.Frame):
         self.canvas.mpl_connect("pick_event", self.toggle_series)
         self.status = tk.StringVar()
         ttk.Label(self, textvariable=self.status, style="Error.Surface.TLabel").grid(
-            row=2, column=0, columnspan=2, sticky="w")
+            row=2, column=0, sticky="w")
+        self.sync_status = tk.StringVar()
+        ttk.Label(self, textvariable=self.sync_status, style="Muted.Surface.TLabel").grid(
+            row=2, column=1, sticky="e")
         self.select_period(self.period)
 
     def select_period(self, period):
@@ -141,6 +191,10 @@ class TemperatureChart(ttk.Frame):
             self.node_ids.setdefault(sensor["node_id"].upper())
         if changed or len(self.node_ids) != previous_count or observed_ms - self.last_draw_ms >= 15_000:
             self.draw()
+
+    def history_imported(self):
+        self.node_ids.update(dict.fromkeys(self.history.known_nodes()))
+        self.draw()
 
     def draw(self):
         end_ms = self.last_draw_ms = time.time_ns() // 1_000_000
