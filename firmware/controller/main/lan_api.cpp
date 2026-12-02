@@ -1,5 +1,7 @@
 #include <cstring>
 #include <iterator>
+#include <memory>
+#include <new>
 #include <strings.h>
 
 #include "cJSON.h"
@@ -11,6 +13,7 @@
 #include "lwip/sockets.h"
 
 #include "heat_control.h"
+#include "heat_log.h"
 #include "heat_settings_json.h"
 #include "local_config.h"
 #include "satellites.h"
@@ -19,6 +22,7 @@ namespace {
 constexpr char tag[] = "lan_api";
 constexpr char telemetry_path[] = "/api/v1/telemetry";
 constexpr char heating_path[] = "/api/v1/heating";
+constexpr char transitions_path[] = "/api/v1/heating/transitions";
 constexpr std::size_t max_settings_body = 256;
 
 bool from_home_subnet(httpd_req_t *request)
@@ -53,26 +57,31 @@ bool from_home_subnet(httpd_req_t *request)
     return (address & ip.netmask.addr) == (ip.ip.addr & ip.netmask.addr);
 }
 
+const char *reading_status_name(ReadingStatus status)
+{
+    switch (status) {
+        case ReadingStatus::waiting: return "waiting";
+        case ReadingStatus::sensor_error: return "sensor_error";
+        case ReadingStatus::stale: return "stale";
+        case ReadingStatus::fresh: return "fresh";
+    }
+    return "waiting";
+}
+
 bool add_satellite(cJSON *array, std::size_t index)
 {
     const auto reading = satellite_reading(index);
     const bool received = reading.received_at_us != 0;
     const auto now_us = esp_timer_get_time();
     const int64_t age_us = received ? now_us - reading.received_at_us : 0;
-    const char *status = "waiting";
-    switch (reading_status(reading, now_us)) {
-        case ReadingStatus::waiting: break;
-        case ReadingStatus::sensor_error: status = "sensor_error"; break;
-        case ReadingStatus::stale: status = "stale"; break;
-        case ReadingStatus::fresh: status = "fresh"; break;
-    }
+    const auto status = reading_status(reading, now_us);
     auto *entry = cJSON_CreateObject();
     if (!entry || !cJSON_AddItemToArray(array, entry)) {
         cJSON_Delete(entry);
         return false;
     }
     return cJSON_AddStringToObject(entry, "node_id", satellite_ids[index + 1]) &&
-           cJSON_AddStringToObject(entry, "status", status) &&
+           cJSON_AddStringToObject(entry, "status", reading_status_name(status)) &&
            (received ? cJSON_AddNumberToObject(entry, "age_ms", age_us / 1000)
                      : cJSON_AddNullToObject(entry, "age_ms")) &&
            (received ? cJSON_AddNumberToObject(entry, "sequence", reading.sequence)
@@ -121,6 +130,40 @@ esp_err_t send_json(httpd_req_t *request, cJSON *response, bool complete)
     const auto result = httpd_resp_sendstr(request, body);
     cJSON_free(body);
     return result;
+}
+
+esp_err_t get_heat_transitions(httpd_req_t *request)
+{
+    if (!from_home_subnet(request)) {
+        return httpd_resp_send_err(request, HTTPD_403_FORBIDDEN, nullptr);
+    }
+    const std::unique_ptr<HeatTransitionLog> log(new (std::nothrow) HeatTransitionLog);
+    if (!log) {
+        return httpd_resp_send_err(request, HTTPD_500_INTERNAL_SERVER_ERROR, nullptr);
+    }
+    const auto uptime_ms = read_heat_transitions(*log);
+    auto *response = cJSON_CreateObject();
+    auto *entries = response ? cJSON_AddArrayToObject(response, "transitions") : nullptr;
+    bool ready = entries && cJSON_AddNumberToObject(response, "uptime_ms", uptime_ms) &&
+                 cJSON_AddStringToObject(response, "mode", heat_mode_name());
+    for (std::size_t index = 0; ready && index < log->size(); ++index) {
+        const auto &transition = (*log)[index];
+        const auto status = transition.temperature_status;
+        const bool has_temperature = status == ReadingStatus::fresh || status == ReadingStatus::stale;
+        auto *entry = cJSON_CreateObject();
+        if (!entry || !cJSON_AddItemToArray(entries, entry)) {
+            cJSON_Delete(entry);
+            ready = false;
+            break;
+        }
+        ready = cJSON_AddNumberToObject(entry, "uptime_ms", transition.uptime_ms) &&
+                cJSON_AddBoolToObject(entry, "requested", transition.requested) &&
+                cJSON_AddStringToObject(entry, "reason", heat_reason_name(transition.reason)) &&
+                cJSON_AddStringToObject(entry, "temperature_status", reading_status_name(status)) &&
+                (has_temperature ? cJSON_AddNumberToObject(entry, "temperature_centi_c", transition.temperature_centi_c)
+                                 : cJSON_AddNullToObject(entry, "temperature_centi_c"));
+    }
+    return send_json(request, response, ready);
 }
 
 esp_err_t get_telemetry(httpd_req_t *request)
@@ -219,6 +262,7 @@ void start_lan_api(esp_netif_t *netif)
             {.uri = telemetry_path, .method = HTTP_GET, .handler = get_telemetry, .user_ctx = netif},
             {.uri = heating_path, .method = HTTP_GET, .handler = heating, .user_ctx = netif},
             {.uri = heating_path, .method = HTTP_PUT, .handler = heating, .user_ctx = netif},
+            {.uri = transitions_path, .method = HTTP_GET, .handler = get_heat_transitions, .user_ctx = netif},
         };
         for (const auto &route : routes) {
             result = httpd_register_uri_handler(server, &route);

@@ -53,6 +53,10 @@ def save_heating(controller, settings):
     return request_json(str(controller), "heating", "PUT", settings)
 
 
+def fetch_heat_transitions(controller):
+    return request_json(str(controller), "heating/transitions")
+
+
 def fetch(controller):
     return fetch_telemetry(controller)["satellites"]
 

@@ -66,6 +66,16 @@ constexpr bool valid_heat_delay(int seconds)
     return seconds >= 0 && seconds <= heat_delay_max_s;
 }
 
+constexpr bool valid_heat_setpoint(int setpoint)
+{
+    return setpoint >= heat_setpoint_min_centi_c && setpoint <= heat_setpoint_max_centi_c;
+}
+
+constexpr bool valid_heat_hysteresis(int hysteresis)
+{
+    return hysteresis >= 0 && hysteresis <= heat_hysteresis_max_centi_c;
+}
+
 constexpr int64_t heat_remaining_ms(int64_t until_us, int64_t now_us)
 {
     return until_us > now_us ? (until_us - now_us + 999) / 1000 : 0;

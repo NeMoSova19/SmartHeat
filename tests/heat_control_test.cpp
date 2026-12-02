@@ -1,4 +1,5 @@
 #include "heat_control.h"
+#include "heat_log.h"
 
 namespace {
 constexpr int64_t second = 1'000'000;
@@ -129,12 +130,37 @@ constexpr bool test_disable_and_sensor_error()
            error.minimum_off_remaining_ms == 180'000;
 }
 
+constexpr bool test_transition_log()
+{
+    HeatTransitionLog log;
+    const HeatDecision off{false, HeatReason::disabled};
+    const HeatDecision on{true, HeatReason::below_setpoint};
+    const HeatDecision stale{false, HeatReason::stale};
+    const auto reading = sample(second, 2110);
+    log.record(off, off, reading, second);
+    log.record(off, on, reading, second);
+    log.record(on, on, reading, 2 * second);
+    log.record(on, stale, reading, 92 * second);
+    if (log.size() != 2 || !log[0].requested || log[0].reason != HeatReason::below_setpoint ||
+        log[0].temperature_status != ReadingStatus::fresh || log[1].requested ||
+        log[1].reason != HeatReason::stale || log[1].temperature_centi_c != 2110 ||
+        log[1].temperature_status != ReadingStatus::stale || log[1].uptime_ms != 92'000) {
+        return false;
+    }
+    for (int i = 0; i < 65; ++i) {
+        const auto now = (100 + i) * second;
+        log.record(i % 2 == 0 ? on : off, i % 2 == 0 ? off : on, sample(now), now);
+    }
+    return log.size() == 64 && log[0].uptime_ms == 101'000 && log[63].uptime_ms == 164'000;
+}
+
 static_assert(test_first_request_after_saving());
 static_assert(test_startup_pause());
 static_assert(test_configurable_minimum_times());
 static_assert(test_hysteresis());
 static_assert(test_stale_and_recovery());
 static_assert(test_disable_and_sensor_error());
+static_assert(test_transition_log());
 }
 
 int main() {}

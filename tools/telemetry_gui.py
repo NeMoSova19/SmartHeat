@@ -15,7 +15,7 @@ import tkinter as tk
 from tkinter import messagebox, ttk
 
 from monitor_theme import ERROR, MUTED, SURFACE, WARNING, configure_theme
-from telemetry import ControllerError, STATUSES, fetch_telemetry, save_heating
+from telemetry import ControllerError, STATUSES, fetch_heat_transitions, fetch_telemetry, save_heating
 
 
 HEAT_REASONS = {
@@ -69,7 +69,7 @@ def seconds_input(value, label):
 
 
 class HeatingPanel(ttk.Frame):
-    def __init__(self, parent, names, on_save):
+    def __init__(self, parent, names, on_save, on_open_log):
         super().__init__(parent, style="Surface.TFrame", padding=(14, 10))
         self.names = names
         self.on_save = on_save
@@ -84,8 +84,10 @@ class HeatingPanel(ttk.Frame):
         ttk.Label(self, text="Отопление", style="Heading.TLabel", background=SURFACE).grid(
             row=0, column=0, sticky="w")
         self.mode = tk.StringVar()
-        ttk.Label(self, textvariable=self.mode, style="Muted.Surface.TLabel").grid(
-            row=0, column=1, sticky="e")
+        actions = ttk.Frame(self, style="Surface.TFrame")
+        actions.grid(row=0, column=1, sticky="e")
+        ttk.Label(actions, textvariable=self.mode, style="Muted.Surface.TLabel").pack(side="left", padx=(0, 10))
+        ttk.Button(actions, text="Журнал переключений", command=on_open_log).pack(side="left")
         self.summary = tk.StringVar(value="Ожидание данных")
         ttk.Label(self, textvariable=self.summary, style="Surface.TLabel").grid(
             row=1, column=0, columnspan=2, sticky="w", pady=(4, 0))
@@ -272,6 +274,83 @@ class HeatingPanel(ttk.Frame):
             self.set_feedback("Настройки отличаются от отправленных", "Warning")
 
 
+class TransitionWindow(tk.Toplevel):
+    def __init__(self, parent, controller):
+        super().__init__(parent)
+        self.controller = controller
+        self.responses = SimpleQueue()
+        self.last_entries = None
+        self.title("SmartHeat · Журнал переключений")
+        self.geometry("680x380")
+        self.minsize(640, 250)
+        self.transient(parent)
+        self.configure(background=parent.cget("background"))
+        self.protocol("WM_DELETE_WINDOW", self.close)
+
+        panel = ttk.Frame(self, padding=12)
+        panel.pack(fill="both", expand=True)
+        panel.columnconfigure(0, weight=1)
+        panel.rowconfigure(0, weight=1)
+        self.table = ttk.Treeview(panel, columns=("time", "state", "temperature", "reason"), show="headings")
+        for key, label, width in (("time", "Время ПК", 155), ("state", "Запрос", 70),
+                                  ("temperature", "Темп., °C", 112), ("reason", "Причина", 260)):
+            anchor = "w" if key in ("time", "reason") else "center"
+            self.table.heading(key, text=label, anchor=anchor)
+            self.table.column(key, width=width, minwidth=width, anchor=anchor, stretch=key == "reason")
+        self.table.grid(row=0, column=0, sticky="nsew")
+        scroll = ttk.Scrollbar(panel, orient="vertical", command=self.table.yview)
+        scroll.grid(row=0, column=1, sticky="ns")
+        self.table.configure(yscrollcommand=scroll.set)
+        self.status = ttk.Label(panel, text="Загрузка…", style="Muted.TLabel")
+        self.status.grid(row=1, column=0, sticky="w", pady=(6, 0))
+        self.request()
+
+    def close(self):
+        self.after_cancel(self.next_action)
+        self.destroy()
+
+    def request(self):
+        Thread(target=self.fetch, daemon=True).start()
+        self.next_action = self.after(80, self.receive)
+
+    def fetch(self):
+        try:
+            data = fetch_heat_transitions(self.controller)
+            observed_ms = time.time_ns() // 1_000_000
+            uptime_ms = data["uptime_ms"]
+            entries = data["transitions"]
+            if not isinstance(entries, list) or not all(0 <= entry["uptime_ms"] <= uptime_ms for entry in entries):
+                raise ValueError("unexpected transition response")
+            rows = []
+            for entry in reversed(entries):
+                stamp = datetime.fromtimestamp((observed_ms - uptime_ms + entry["uptime_ms"]) / 1000)
+                temperature = format_value(entry["temperature_centi_c"], 100, 2)
+                if entry["temperature_status"] == "stale":
+                    temperature += " (устар.)"
+                rows.append((stamp.strftime("%d.%m.%Y %H:%M:%S"), "ВКЛ" if entry["requested"] else "ВЫКЛ",
+                             temperature, HEAT_REASONS.get(entry["reason"], entry["reason"])))
+            mode = "Стенд с реле" if data["mode"] == "relay_auto" else "Симуляция"
+            self.responses.put((entries, rows, mode if rows else f"{mode} · Переходов пока нет"))
+        except CONNECTION_ERRORS as error:
+            unsupported = isinstance(error, ControllerError) and error.status == 404
+            status = "Журнал недоступен в этой прошивке" if unsupported else "Не удалось обновить журнал"
+            self.responses.put((None, [], status))
+
+    def receive(self):
+        try:
+            entries, rows, status = self.responses.get_nowait()
+        except Empty:
+            self.next_action = self.after(80, self.receive)
+            return
+        if entries is not None and entries != self.last_entries:
+            self.table.delete(*self.table.get_children())
+            for row in rows:
+                self.table.insert("", "end", values=row)
+            self.last_entries = entries
+        self.status.configure(text=status, style="Muted.TLabel" if entries is not None else "Warning.TLabel")
+        self.next_action = self.after(2000, self.request)
+
+
 class Monitor:
     def __init__(self, window, controller, names, history, chart_type):
         self.window = window
@@ -282,6 +361,7 @@ class Monitor:
         self.in_flight = False
         self.next_poll = 0
         self.names_rows = dict(names)
+        self.transition_window = None
 
         window.title("SmartHeat · Монитор датчиков")
         window.geometry("1030x740")
@@ -323,7 +403,7 @@ class Monitor:
         self.sensor_id.grid(row=0, column=0, sticky="e", padx=(0, 4))
         self.table.bind("<<TreeviewSelect>>", self.show_sensor_id)
 
-        self.heating = HeatingPanel(panel, names, self.queue_save)
+        self.heating = HeatingPanel(panel, names, self.queue_save, self.open_transitions)
         self.heating.grid(row=2, column=0, sticky="ew", pady=(0, 10))
         self.chart = chart_type(panel, history, names)
         self.chart.grid(row=3, column=0, sticky="nsew")
@@ -333,6 +413,12 @@ class Monitor:
     def show_sensor_id(self, _event=None):
         selected = self.table.selection()
         self.sensor_id.configure(text=f"ID {selected[0]}" if selected else "")
+
+    def open_transitions(self):
+        if self.transition_window is None or not self.transition_window.winfo_exists():
+            self.transition_window = TransitionWindow(self.window, self.controller)
+        else:
+            self.transition_window.lift()
 
     def update_rows(self, sensors, waiting=False):
         if sensors is not None:
