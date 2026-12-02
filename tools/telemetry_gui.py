@@ -471,12 +471,15 @@ class Monitor:
         self.transition_window = None
         self.regulation_window = None
         self.export_window = None
-        self.fullscreen = False
         self.satellites = []
 
         window.title("SmartHeat · Монитор датчиков")
         window.geometry("1030x820")
         window.minsize(790, 720)
+        if window.tk.call("tk", "windowingsystem") == "x11":
+            window.attributes("-zoomed", True)
+        else:
+            window.state("zoomed")
         configure_theme(window)
         panel = ttk.Frame(window, padding=(18, 13))
         panel.pack(fill="both", expand=True)
@@ -493,12 +496,6 @@ class Monitor:
         export_button.grid(row=0, column=2, padx=(12, 0))
         if history is None:
             export_button.state(["disabled"])
-        self.screen_button = ttk.Button(header, width=14, command=self.toggle_fullscreen)
-        self.screen_button.grid(row=0, column=3, padx=(5, 0))
-        ttk.Button(header, text="Закрыть", command=window.destroy).grid(row=0, column=4, padx=(5, 0))
-        window.bind("<F11>", self.toggle_fullscreen)
-        window.bind("<Escape>", self.leave_fullscreen)
-        self.set_fullscreen(True)
 
         sensors = ttk.Frame(panel, style="Surface.TFrame", padding=(12, 7))
         sensors.grid(row=1, column=0, sticky="ew", pady=(0, 10))
@@ -534,18 +531,6 @@ class Monitor:
     def show_sensor_id(self, _event=None):
         selected = self.table.selection()
         self.sensor_id.configure(text=f"ID {selected[0]}" if selected else "")
-
-    def set_fullscreen(self, enabled):
-        self.fullscreen = enabled
-        self.window.attributes("-fullscreen", enabled)
-        self.screen_button.configure(text="В окно" if enabled else "На весь экран")
-
-    def toggle_fullscreen(self, _event=None):
-        self.set_fullscreen(not self.fullscreen)
-
-    def leave_fullscreen(self, _event=None):
-        if self.fullscreen:
-            self.set_fullscreen(False)
 
     def open_export(self):
         if self.export_window is not None and self.export_window.winfo_exists():

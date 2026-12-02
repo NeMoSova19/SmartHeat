@@ -148,6 +148,8 @@ class TemperatureHistoryTest(unittest.TestCase):
                          [(0, 2100), (30_000, 2300), (90_000, 6800 / 3), (150_000, 7000 / 3), (250_000, 1900)])
         self.assertEqual(list(smooth_points(points, 5 * MINUTE_MS, use_median=True)),
                          [(0, 2100), (30_000, 2300), (90_000, 2200), (150_000, 2250), (250_000, 1900)])
+        self.assertEqual(list(smooth_points(points, 150_000, use_median=True, start_ms=90_000)),
+                         [(90_000, 2200), (150_000, 2250), (250_000, 1900)])
 
 
 if __name__ == "__main__":

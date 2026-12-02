@@ -3,6 +3,7 @@
 from bisect import bisect_left
 from collections import deque
 from datetime import datetime
+from decimal import Decimal
 import math
 from pathlib import Path
 import sqlite3
@@ -42,10 +43,10 @@ RELAY_STYLES = {
 }
 RELAY_MARKER_Y = 0.05
 SMOOTHING = {
-    "mean_2": ("Среднее 2 мин", 2 * MINUTE_MS, "--", "┄"),
-    "mean_5": ("Среднее 5 мин", 5 * MINUTE_MS, "-.", "┅"),
-    "mean_15": ("Среднее 15 мин", 15 * MINUTE_MS, "-", "━"),
-    "median_5": ("Медиана 5 мин", 5 * MINUTE_MS, ":", "⋯"),
+    "mean_1": ("Среднее 1", 2, "--", "┄"),
+    "mean_2": ("Среднее 2", 5, "-.", "┅"),
+    "mean_3": ("Среднее 3", 15, "-", "━"),
+    "median": ("Медиана", 5, ":", "⋯"),
 }
 
 
@@ -250,7 +251,7 @@ def history_time_ms(row, boot_ms):
     return row["utc_s"] * 1000 if row["utc_s"] is not None else boot_ms + row["uptime_s"] * 1000
 
 
-def smooth_points(points, window_ms, use_median=False):
+def smooth_points(points, window_ms, use_median=False, start_ms=None):
     window = deque()
     total = 0
     previous = None
@@ -262,8 +263,9 @@ def smooth_points(points, window_ms, use_median=False):
             total -= window.popleft()[1]
         window.append((stamp, value))
         total += value
-        smoothed = median(sample for _, sample in window) if use_median else total / len(window)
-        yield stamp, smoothed
+        if start_ms is None or stamp >= start_ms:
+            smoothed = median(sample for _, sample in window) if use_median else total / len(window)
+            yield stamp, smoothed
         previous = stamp
 
 
@@ -277,7 +279,7 @@ class TemperatureChart(ttk.Frame):
         self.metric = "temperature"
         self.node_ids = dict.fromkeys(history.known_nodes() if history else ())
         self.node_ids.update(dict.fromkeys(names))
-        self.smoothing = set()
+        self.smoothing = {}
         self.smoothing_window = None
         self.view_end_ms = None
         self.visible_end_ms = 0
@@ -368,29 +370,57 @@ class TemperatureChart(ttk.Frame):
         window.resizable(False, False)
         panel = ttk.Frame(window, padding=12)
         panel.pack(fill="both", expand=True)
+        fields = {}
         ttk.Label(panel, text="Спутник").grid(row=0, column=0, sticky="w", pady=(0, 6))
         for column, (label, *_style) in enumerate(SMOOTHING.values(), start=1):
-            ttk.Label(panel, text=label).grid(row=0, column=column, padx=8, pady=(0, 6))
+            ttk.Label(panel, text=f"{label}, мин").grid(row=0, column=column, padx=8, pady=(0, 6))
         if not self.node_ids:
             ttk.Label(panel, text="Нет спутников", style="Muted.TLabel").grid(row=1, column=0, sticky="w")
         for row, node_id in enumerate(self.node_ids, start=1):
             ttk.Label(panel, text=self.names.get(node_id, node_id), wraplength=150).grid(
                 row=row, column=0, sticky="w", padx=(0, 12), pady=3)
-            for column, method in enumerate(SMOOTHING, start=1):
+            for column, (method, (_, default_minutes, _, _)) in enumerate(SMOOTHING.items(), start=1):
                 key = (node_id, method)
-                enabled = tk.BooleanVar(window, value=key in self.smoothing)
-                button = ttk.Checkbutton(
-                    panel, variable=enabled, command=lambda selected=key, value=enabled:
-                    self.set_smoothing(selected, value.get()))
-                button.grid(row=row, column=column)
+                active, minutes = self.smoothing.get(key, (False, Decimal(default_minutes)))
+                enabled = tk.BooleanVar(window, value=active)
+                cell = ttk.Frame(panel)
+                cell.grid(row=row, column=column, padx=5, pady=3)
+                ttk.Checkbutton(cell, variable=enabled).pack(side="left")
+                entry = ttk.Entry(cell, width=7, justify="right")
+                entry.insert(0, format(minutes, "f").replace(".", ","))
+                entry.pack(side="left")
+                fields[key] = (enabled, entry)
+        footer = len(self.node_ids) + 2
+        feedback = ttk.Label(panel, style="Error.TLabel")
+        feedback.grid(row=footer, column=0, columnspan=5, sticky="w", pady=(8, 0))
+
+        def apply_settings(_event=None):
+            self.apply_smoothing(window, fields, feedback)
+
+        ttk.Button(panel, text="Применить", command=apply_settings, style="Accent.TButton").grid(
+            row=footer + 1, column=0, columnspan=5, sticky="e", pady=(8, 0))
+        window.bind("<Return>", apply_settings)
         window.bind("<Escape>", lambda _event: window.destroy())
 
-    def set_smoothing(self, key, enabled):
-        if enabled:
-            self.smoothing.add(key)
-        else:
-            self.smoothing.discard(key)
-        self.hidden.discard(key)
+    def apply_smoothing(self, window, fields, feedback):
+        settings = {}
+        for key, (enabled, entry) in fields.items():
+            text = entry.get().strip().replace(",", ".")
+            whole, separator, fraction = text.partition(".")
+            valid = whole.isdecimal() and (not separator or fraction.isdecimal())
+            minutes = Decimal(text) if valid else 0
+            if minutes <= 0:
+                feedback.configure(text="Длительность в минутах должна быть больше нуля.")
+                entry.focus_set()
+                entry.selection_range(0, "end")
+                return
+            settings[key] = (enabled.get(), minutes)
+        self.hidden.difference_update(
+            key for key, (enabled, _) in settings.items()
+            if enabled and not self.smoothing.get(key, (False, 0))[0]
+        )
+        self.smoothing = settings
+        window.destroy()
         self.draw()
 
     def move_by(self, direction):
@@ -480,7 +510,11 @@ class TemperatureChart(ttk.Frame):
     def draw(self):
         now = self.last_draw_ms = time.time_ns() // 1_000_000
         duration = PERIODS[self.period]
-        pre_roll_ms = max((SMOOTHING[method][1] for _, method in self.smoothing), default=0)
+        active_smoothing = {
+            key: (minutes, int(minutes * MINUTE_MS))
+            for key, (enabled, minutes) in self.smoothing.items() if enabled
+        }
+        pre_roll_ms = max((window_ms for _, window_ms in active_smoothing.values()), default=0)
         try:
             series, events = {}, []
             oldest = self.history.oldest_timestamp(self.controller, self.node_ids) if self.history else None
@@ -490,7 +524,8 @@ class TemperatureChart(ttk.Frame):
             self.visible_end_ms = end_ms
             start_ms = end_ms - duration
             if self.history is not None:
-                series = self.history.series(self.node_ids, start_ms - pre_roll_ms, end_ms, self.metric)
+                series_start = max(start_ms - pre_roll_ms, oldest) if oldest is not None else start_ms
+                series = self.history.series(self.node_ids, series_start, end_ms, self.metric)
                 events = self.history.relay_events(self.controller, start_ms, end_ms)
         except sqlite3.Error:
             self.status.set("Не удалось прочитать историю")
@@ -528,11 +563,14 @@ class TemperatureChart(ttk.Frame):
             name = self.names.get(node_id, node_id)
             visible_points = [(stamp, value) for stamp, value in points if stamp >= start_ms]
             self.draw_series((node_id, "raw"), visible_points, name, color, "-", "•", legend, values)
-            for method, (label, window_ms, linestyle, glyph) in SMOOTHING.items():
+            for method, (_, _, linestyle, glyph) in SMOOTHING.items():
                 key = (node_id, method)
-                if key in self.smoothing:
-                    smoothed = [(stamp, value) for stamp, value in smooth_points(points, window_ms, method == "median_5")
-                                if stamp >= start_ms]
+                if key in active_smoothing:
+                    minutes, window_ms = active_smoothing[key]
+                    use_median = method == "median"
+                    duration_text = format(minutes, "f").replace(".", ",")
+                    label = f"{'Медиана' if use_median else 'Среднее'} {duration_text} мин"
+                    smoothed = list(smooth_points(points, window_ms, use_median, start_ms))
                     self.draw_series(key, smoothed, f"{name} · {label}", color, linestyle, glyph, legend, values)
 
         if values:
