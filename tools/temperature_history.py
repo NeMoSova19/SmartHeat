@@ -38,8 +38,8 @@ METRICS = {
     "humidity": ("Влажность", "%", "humidity_centi_pct"),
 }
 METRIC_COLORS = {
-    "temperature": ("#f5cb6b", "#f29369", "#ed829a", "#ffc19a", "#e8e080", "#ce9a64"),
-    "humidity": ("#79c8ff", "#a695ff", "#72decb", "#8ca5fc", "#a5dbee", "#c4a4e6"),
+    "temperature": ("#ffe119", "#ff568f", "#ff8b20", "#ee7bff", "#ffe2ba", "#ff9b8a"),
+    "humidity": ("#40bcff", "#59f36a", "#a783ff", "#22e7d2", "#9baeff", "#c7f87a"),
 }
 RELAY_STYLES = {
     "RELAY_ON": ("Запрос ВКЛ", ACCENT, "^", "--"),
@@ -770,7 +770,7 @@ class TemperatureChart(ttk.Frame):
             return
         raw = key[-1] == "raw"
         axis.plot(timestamps, measurements, color=color, linestyle=linestyle, marker="." if raw else None,
-                  linewidth=1.25 if raw else 2.1, alpha=0.7 if raw else 1.0, markersize=4, label=label)
+                  linewidth=1.65 if raw else 2.1, markersize=3, label=label)
         if gaps:
             axis.add_collection(LineCollection(gaps, colors=color, linestyles=(0, (3, 3)),
                                                linewidths=1.0 if raw else 1.5, alpha=0.45), autolim=False)
