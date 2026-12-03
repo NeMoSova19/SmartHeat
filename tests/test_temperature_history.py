@@ -206,13 +206,38 @@ class TemperatureHistoryTest(unittest.TestCase):
 
         axes = Figure().add_subplot()
         axes.set_xlim(start, end)
-        chart = SimpleNamespace(axes=axes, hidden=set(), visible_series={}, date_number=lambda stamp: stamp)
-        key, values = (NODE, "raw"), []
-        TemperatureChart.draw_series(chart, key, points, "Датчик", "green", "-", "•", [], values)
+        chart = SimpleNamespace(visible_series={}, date_number=lambda stamp: stamp)
+        key, values = ("humidity", NODE, "raw"), []
+        TemperatureChart.draw_series(chart, axes, key, points, "Датчик", "green", "-", values)
         self.assertEqual(axes.collections[0].get_segments()[0].tolist(),
                          [[BASE_UTC_S * 1000, 33], [(BASE_UTC_S + 300) * 1000, 43]])
         self.assertEqual(values, [37, 39])
-        self.assertEqual(chart.visible_series[key][1], [])
+        self.assertEqual(chart.visible_series[key][2], [])
+
+    def test_chart_scales_each_measurement_independently_on_shared_time_axis(self):
+        axes = Figure().add_subplot()
+        axes.set_xlim(0, 100)
+        chart = SimpleNamespace(axes=axes, hidden=set(), visible_series={}, series_axes={},
+                                date_number=lambda stamp: stamp, names={NODE: "Комната"},
+                                configure_series_axis=TemperatureChart.configure_series_axis)
+        chart.draw_series = TemperatureChart.draw_series.__get__(chart)
+        nodes = [NODE, "02:00:00:00:00:02"]
+        legend = []
+        TemperatureChart.draw_metric(chart, "temperature", {nodes[0]: [(0, 2200), (100, 2300)],
+                                                               nodes[1]: [(0, 5600), (100, 6200)]}, 0, {}, legend)
+        TemperatureChart.draw_metric(chart, "humidity", {nodes[0]: [(0, 4100), (100, 4300)],
+                                                            nodes[1]: []}, 0, {}, legend)
+
+        room, radiator, humidity = chart.series_axes.values()
+        self.assertEqual([axis.get_xlim() for axis in (room, radiator, humidity)], [axes.get_xlim()] * 3)
+        self.assertLess(room.get_ylim()[1], humidity.get_ylim()[0])
+        self.assertLess(humidity.get_ylim()[1], radiator.get_ylim()[0])
+        self.assertEqual(room.yaxis.get_ticks_position(), "left")
+        self.assertEqual(humidity.yaxis.get_ticks_position(), "right")
+        colors = [axis.lines[0].get_color() for axis in (room, radiator, humidity)]
+        self.assertEqual(len(set(colors)), 3)
+        self.assertEqual([entry[2] for entry in legend[:3]], colors)
+        self.assertNotIn(("humidity", nodes[1]), chart.series_axes)
 
     def test_smoothing_uses_time_windows_and_restarts_after_gap(self):
         points = [(0, 2100), (30_000, 2500), (90_000, 2200), (150_000, 2300), (250_000, 1900)]

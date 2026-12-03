@@ -25,18 +25,21 @@ MINUTE_MS = 60_000
 HOUR_MS = 60 * MINUTE_MS
 MAX_GAP_MS = 90_000
 PERIODS = {
-    "5 мин": 5 * MINUTE_MS,
-    "10 мин": 10 * MINUTE_MS,
     "30 мин": 30 * MINUTE_MS,
     "1 ч": HOUR_MS,
+    "2 ч": 2 * HOUR_MS,
+    "3 ч": 3 * HOUR_MS,
     "6 ч": 6 * HOUR_MS,
     "12 ч": 12 * HOUR_MS,
     "24 ч": 24 * HOUR_MS,
 }
-COLORS = (ACCENT, "#f2a17e", "#a9baff", "#efcb73", "#e7a5db", "#83d8f0")
 METRICS = {
     "temperature": ("Температура", "°C", "temperature_centi_c"),
     "humidity": ("Влажность", "%", "humidity_centi_pct"),
+}
+METRIC_COLORS = {
+    "temperature": ("#f5cb6b", "#f29369", "#ed829a", "#ffc19a", "#e8e080", "#ce9a64"),
+    "humidity": ("#79c8ff", "#a695ff", "#72decb", "#8ca5fc", "#a5dbee", "#c4a4e6"),
 }
 RELAY_STYLES = {
     "RELAY_ON": ("Запрос ВКЛ", ACCENT, "^", "--"),
@@ -362,7 +365,6 @@ class TemperatureChart(ttk.Frame):
         self.controller = str(controller)
         self.legacy_controller = None
         self.heat_reasons = heat_reasons
-        self.metric = "temperature"
         self.node_ids = dict.fromkeys(history.known_nodes() if history else ())
         self.node_ids.update(dict.fromkeys(names))
         self.smoothing = {}
@@ -373,6 +375,7 @@ class TemperatureChart(ttk.Frame):
         self.drag_redraw = None
         self.drag_moved = False
         self.last_draw_ms = 0
+        self.series_axes = {}
         self.visible_series = {}
         self.hidden = set()
         self.legend_entries = []
@@ -381,13 +384,11 @@ class TemperatureChart(ttk.Frame):
         self.rowconfigure(1, weight=1)
         metrics = ttk.Frame(self, style="Surface.TFrame")
         metrics.grid(row=0, column=0, sticky="w")
-        self.metric_buttons = {}
+        self.metric_enabled = {}
         for metric, (label, _unit, _column) in METRICS.items():
-            button = ttk.Button(metrics, text=label, padding=(8, 4),
-                                command=lambda value=metric: self.select_metric(value))
-            button.pack(side="left", padx=(0, 2))
-            self.metric_buttons[metric] = button
-        self.metric_buttons[self.metric].state(["selected"])
+            enabled = self.metric_enabled[metric] = tk.BooleanVar(self, value=metric == "temperature")
+            ttk.Checkbutton(metrics, text=label, variable=enabled, command=self.draw,
+                            style="Surface.TCheckbutton").pack(side="left", padx=(0, 8))
         selector = ttk.Frame(self, style="Surface.TFrame")
         selector.grid(row=0, column=1, sticky="e")
         self.period = "1 ч"
@@ -503,7 +504,7 @@ class TemperatureChart(ttk.Frame):
                 return
             settings[key] = (enabled.get(), minutes)
         self.hidden.difference_update(
-            key for key, (enabled, _) in settings.items()
+            (metric, *key) for metric in METRICS for key, (enabled, _) in settings.items()
             if enabled and not self.smoothing.get(key, (False, 0))[0]
         )
         self.smoothing = settings
@@ -519,7 +520,8 @@ class TemperatureChart(ttk.Frame):
         self.draw()
 
     def begin_drag(self, event):
-        if event.button == MouseButton.LEFT and event.inaxes == self.axes:
+        if (event.button == MouseButton.LEFT and event.x is not None and event.y is not None
+                and self.axes.bbox.contains(event.x, event.y)):
             self.drag_origin = (event.x, self.visible_end_ms, PERIODS[self.period] / self.axes.bbox.width)
             self.drag_moved = False
             self.clear_hover()
@@ -547,7 +549,7 @@ class TemperatureChart(ttk.Frame):
             self.redraw_drag()
 
     def configure_time_axis(self, _event=None):
-        width = self.canvas.figure.bbox.width
+        width = self.axes.bbox.width
         max_ticks = max(4, min(10, int(width / 77)))
         local_time = datetime.now().astimezone().tzinfo
         locator = dates.AutoDateLocator(tz=local_time, minticks=3, maxticks=max_ticks)
@@ -560,12 +562,6 @@ class TemperatureChart(ttk.Frame):
         self.axes.xaxis.set_major_locator(locator)
         self.axes.xaxis.set_major_formatter(formatter)
         self.axes.xaxis.get_offset_text().set_color(MUTED)
-
-    def select_metric(self, metric):
-        self.metric_buttons[self.metric].state(["!selected"])
-        self.metric = metric
-        self.metric_buttons[metric].state(["selected"])
-        self.draw()
 
     def select_period(self, period):
         self.period_buttons[self.period].state(["!selected"])
@@ -602,6 +598,7 @@ class TemperatureChart(ttk.Frame):
             for key, (enabled, minutes) in self.smoothing.items() if enabled
         }
         pre_roll_ms = max((window_ms for _, window_ms in active_smoothing.values()), default=0)
+        metrics = [metric for metric, enabled in self.metric_enabled.items() if enabled.get()]
         try:
             series, events, estimates = {}, [], []
             oldest = self.history.oldest_timestamp(self.controller, self.node_ids) if self.history else None
@@ -615,8 +612,8 @@ class TemperatureChart(ttk.Frame):
             self.visible_end_ms = end_ms
             start_ms = end_ms - duration
             if self.history is not None:
-                series = self.history.series(self.node_ids, start_ms, end_ms, self.metric,
-                                             chart_padding_ms=pre_roll_ms)
+                series = {metric: self.history.series(self.node_ids, start_ms, end_ms, metric,
+                                                      chart_padding_ms=pre_roll_ms) for metric in metrics}
                 events = self.history.relay_events(self.controller, start_ms, end_ms,
                                                    legacy_controller=self.legacy_controller)
                 estimates = self.history.relay_estimates(self.controller, start_ms, end_ms,
@@ -632,50 +629,29 @@ class TemperatureChart(ttk.Frame):
         self.event_times = [self.date_number(stamp) for stamp, _, _ in events]
         self.status.set("")
         axes = self.axes
+        for series_axis in self.series_axes.values():
+            series_axis.remove()
+        self.series_axes.clear()
         axes.clear()
         self.visible_series.clear()
         self.hover_at = None
-        axes.set_facecolor(SURFACE)
+        # Общий слой времени, реле и подсказок остаётся поверх шкал спутников.
+        axes.set_zorder(2)
+        axes.patch.set_visible(False)
         axes.tick_params(colors=MUTED, labelsize=9, length=0, pad=7)
         for spine in axes.spines.values():
             spine.set_visible(False)
         axes.set_xlim(self.date_number(start_ms), self.date_number(end_ms))
-        have_samples = any(points and points[0][0] <= end_ms and points[-1][0] >= start_ms
-                           for points in series.values())
-        if not have_samples:
-            message = "История недоступна" if self.history is None else "За этот период пока нет измерений"
-            axes.text(0.5, 0.5, message, ha="center", va="center", color=MUTED, transform=axes.transAxes)
-        if have_samples:
-            axes.set_ylabel(METRICS[self.metric][1], color=MUTED)
-        axes.grid(axis="y", color=EDGE, linewidth=0.7)
-        axes.set_axisbelow(True)
+        axes.set_ylim(0, 1)
+        axes.set_yticks([])
+        axes.grid(axis="x", color=EDGE, linewidth=0.6, alpha=0.65)
         self.configure_time_axis()
-        axes.yaxis.set_major_locator(ticker.MaxNLocator(nbins=5))
-        axes.yaxis.set_major_formatter(ticker.FuncFormatter(
-            lambda value, _position: f"{value:.2f}".rstrip("0").rstrip(".").replace(".", ",")))
-        legend, values = [], []
-        for index, (node_id, points) in enumerate(series.items()):
-            color = COLORS[index % len(COLORS)]
-            name = self.names.get(node_id, node_id)
-            first = bisect_left(points, start_ms, key=lambda point: point[0])
-            visible_points = points[max(0, first - 1):]
-            self.draw_series((node_id, "raw"), visible_points, name, color, "-", "•", legend, values)
-            for method, (label, _, linestyle, glyph) in SMOOTHING.items():
-                key = (node_id, method)
-                if key in active_smoothing:
-                    minutes, window_ms = active_smoothing[key]
-                    duration_text = format(minutes, "f").replace(".", ",")
-                    smoothing_start = visible_points[0][0] if visible_points else start_ms
-                    smoothed = list(smooth_points(points, window_ms, method, smoothing_start))
-                    self.draw_series(key, smoothed, f"{name} · {label} {duration_text} мин",
-                                     color, linestyle, glyph, legend, values)
-
-        if values:
-            low, high = min(values), max(values)
-            margin = max(0.15, (high - low) * 0.10)
-            axes.set_ylim(low - margin, high + margin)
-        else:
-            axes.set_yticks([])
+        legend = []
+        for metric, samples in series.items():
+            self.draw_metric(metric, samples, start_ms, active_smoothing, legend)
+        if metrics and not self.series_axes:
+            message = "История недоступна" if self.history is None else "За этот период нет видимых измерений"
+            axes.text(0.5, 0.5, message, ha="center", va="center", color=MUTED, transform=axes.transAxes)
         transform = axes.get_xaxis_transform()
         for code, (label, color, marker, linestyle) in RELAY_STYLES.items():
             timestamps = [stamp for stamp, (_, event_code, _) in zip(self.event_times, self.events)
@@ -709,13 +685,66 @@ class TemperatureChart(ttk.Frame):
                 codes.add(code)
                 legend.append((None, f"Оценка {label.removeprefix('Запрос ')}", color, "▧"))
 
-    def draw_series(self, key, points, label, color, linestyle, glyph, legend, values):
-        legend.append((key, label, color, glyph))
-        if key in self.hidden or not points:
-            return
+    def draw_metric(self, metric, samples, start_ms, active_smoothing, legend):
+        temperature = metric == "temperature"
+        unit = METRICS[metric][1]
+        colors = METRIC_COLORS[metric]
+        offset = 0
+        for index, (node_id, points) in enumerate(samples.items()):
+            color = colors[index % len(colors)]
+            name = f"{self.names.get(node_id, node_id)} · {unit}"
+            first = bisect_left(points, start_ms, key=lambda point: point[0])
+            visible_points = points[max(0, first - 1):]
+            curves = [("raw", name, "-" if temperature else "--", "•" if temperature else "┄", visible_points)]
+            for method, (label, _, linestyle, glyph) in SMOOTHING.items():
+                settings = active_smoothing.get((node_id, method))
+                if settings is not None:
+                    minutes, window_ms = settings
+                    duration = format(minutes, "f").replace(".", ",")
+                    smoothing_start = visible_points[0][0] if visible_points else start_ms
+                    smoothed = smooth_points(points, window_ms, method, smoothing_start)
+                    curves.append((method, f"{name} · {label} {duration} мин", linestyle, glyph, smoothed))
+
+            axis = None
+            values = []
+            for curve, label, linestyle, glyph, measurements in curves:
+                key = (metric, node_id, curve)
+                legend.append((key, label, color, glyph))
+                if points and key not in self.hidden:
+                    if axis is None:
+                        axis = self.axes.twinx()
+                    self.draw_series(axis, key, measurements, label, color, linestyle, values)
+            if axis is not None:
+                if values:
+                    self.series_axes[metric, node_id] = axis
+                    self.configure_series_axis(axis, "left" if temperature else "right", offset, color, unit, values)
+                    offset += 46
+                else:
+                    axis.remove()
+
+    @staticmethod
+    def configure_series_axis(axis, side, offset, color, unit, values):
+        axis.set_zorder(1)
+        for spine in axis.spines.values():
+            spine.set_visible(False)
+        spine = axis.spines[side]
+        spine.set_visible(True)
+        spine.set_position(("outward", offset))
+        spine.set_color(color)
+        axis.yaxis.set_ticks_position(side)
+        axis.tick_params(axis="y", colors=color, labelsize=8, length=3, pad=2)
+        axis.yaxis.set_major_locator(ticker.MaxNLocator(nbins=5))
+        axis.yaxis.set_major_formatter(ticker.FuncFormatter(
+            lambda value, _position: f"{value:.2f}".rstrip("0").rstrip(".").replace(".", ",") + f" {unit}"))
+        low, high = min(values), max(values)
+        margin = max(0.15, (high - low) * 0.10)
+        axis.set_ylim(low - margin, high + margin)
+
+    def draw_series(self, axis, key, points, label, color, linestyle, values):
         timestamps, measurements, gaps = [], [], []
         hover_times, hover_points = [], []
-        left, right = self.axes.get_xlim()
+        left, right = axis.get_xlim()
+        initial_count = len(values)
         previous = None
         for stamp, value in points:
             number = self.date_number(stamp)
@@ -737,13 +766,15 @@ class TemperatureChart(ttk.Frame):
             timestamps.append(number)
             measurements.append(measurement)
             previous = (stamp, number, measurement)
-        raw = key[1] == "raw"
-        self.axes.plot(timestamps, measurements, color=color, linestyle=linestyle, marker="." if raw else None,
-                       linewidth=1.25 if raw else 2.1, alpha=0.7 if raw else 1.0, markersize=4, label=label)
+        if len(values) == initial_count:
+            return
+        raw = key[-1] == "raw"
+        axis.plot(timestamps, measurements, color=color, linestyle=linestyle, marker="." if raw else None,
+                  linewidth=1.25 if raw else 2.1, alpha=0.7 if raw else 1.0, markersize=4, label=label)
         if gaps:
-            self.axes.add_collection(LineCollection(gaps, colors=color, linestyles=(0, (3, 3)),
-                                                    linewidths=1.0 if raw else 1.5, alpha=0.45), autolim=False)
-        self.visible_series[key] = (hover_times, hover_points, label)
+            axis.add_collection(LineCollection(gaps, colors=color, linestyles=(0, (3, 3)),
+                                               linewidths=1.0 if raw else 1.5, alpha=0.45), autolim=False)
+        self.visible_series[key] = (axis, hover_times, hover_points, label)
 
     def update_legend(self, entries):
         if entries != self.legend_entries:
@@ -779,24 +810,25 @@ class TemperatureChart(ttk.Frame):
             if event.x is not None:
                 self.drag_to(event)
             return
-        if event.inaxes != self.axes or event.xdata is None or event.ydata is None:
+        if event.x is None or event.y is None or not self.axes.bbox.contains(event.x, event.y):
             self.clear_hover()
             return
+        pointer_time, pointer_y = self.axes.transData.inverted().transform((event.x, event.y))
         nearest = None
-        for key, (times, points, label) in self.visible_series.items():
-            index = bisect_left(times, event.xdata)
+        for key, (axis, times, points, label) in self.visible_series.items():
+            index = bisect_left(times, pointer_time)
             for i in range(max(0, index - 1), min(len(times), index + 1)):
                 timestamp = times[i]
                 received_ms, value = points[i]
-                x, y = self.axes.transData.transform((timestamp, value / 100))
+                x, y = axis.transData.transform((timestamp, value / 100))
                 if abs(x - event.x) > 14 or abs(y - event.y) > 22:
                     continue
                 distance = (x - event.x) ** 2 + (y - event.y) ** 2
                 if nearest is None or distance < nearest[0]:
-                    nearest = (distance, key, label, received_ms, timestamp, value)
-        index = bisect_left(self.event_times, event.xdata)
+                    nearest = (distance, key, label, received_ms, timestamp, value, y)
+        index = bisect_left(self.event_times, pointer_time)
         candidates = range(max(0, index - 1), min(len(self.events), index + 1))
-        nearest_event = min(candidates, key=lambda i: abs(self.event_times[i] - event.xdata), default=None)
+        nearest_event = min(candidates, key=lambda i: abs(self.event_times[i] - pointer_time), default=None)
         if nearest_event is not None:
             timestamp = self.event_times[nearest_event]
             x, y = self.axes.get_xaxis_transform().transform((timestamp, RELAY_MARKER_Y))
@@ -804,22 +836,24 @@ class TemperatureChart(ttk.Frame):
                 occurred_ms, code, reason = self.events[nearest_event]
                 stamp = datetime.fromtimestamp(occurred_ms / 1000).strftime("%d.%m %H:%M:%S")
                 text = f"{RELAY_STYLES[code][0]}  ·  {stamp}\n{self.heat_reasons.get(reason, reason)}"
-                self.show_hover(("relay", nearest_event), timestamp, event.ydata, text, event)
+                self.show_hover(("relay", nearest_event), timestamp, pointer_y, text, event)
                 return
 
-        _, marker_y = self.axes.get_xaxis_transform().transform((event.xdata, RELAY_MARKER_Y))
-        if (nearest is None or abs(marker_y - event.y) <= 10) and self.hover_relay_estimate(event):
+        _, marker_y = self.axes.get_xaxis_transform().transform((pointer_time, RELAY_MARKER_Y))
+        if (nearest is None or abs(marker_y - event.y) <= 10) and self.hover_relay_estimate(
+                event, pointer_time, pointer_y):
             return
         if nearest is None:
             self.clear_hover()
         else:
-            _, key, label, received_ms, timestamp, value = nearest
+            _, key, label, received_ms, timestamp, value, y = nearest
             stamp = datetime.fromtimestamp(received_ms / 1000).strftime("%d.%m %H:%M:%S")
             formatted = f"{value / 100:.2f}".replace(".", ",")
-            text = f"{label}\n{stamp}  ·  {formatted} {METRICS[self.metric][1]}"
-            self.show_hover((key, received_ms), timestamp, value / 100, text, event)
+            text = f"{label}\n{stamp}  ·  {formatted} {METRICS[key[0]][1]}"
+            _, hover_y = self.axes.transAxes.inverted().transform((event.x, y))
+            self.show_hover((key, received_ms), timestamp, hover_y, text, event)
 
-    def hover_relay_estimate(self, event):
+    def hover_relay_estimate(self, event, pointer_time, pointer_y):
         transform = self.axes.get_xaxis_transform()
         for earliest_ms, latest_ms, code, estimate_ms in self.estimates:
             left, _ = transform.transform((self.date_number(earliest_ms), 0))
@@ -832,7 +866,7 @@ class TemperatureChart(ttk.Frame):
                 if estimate_ms is not None:
                     stamp = datetime.fromtimestamp(estimate_ms / 1000).strftime("%H:%M:%S")
                     text += f"\nОколо {stamp}"
-                self.show_hover(("relay_estimate", earliest_ms, code), event.xdata, event.ydata, text, event)
+                self.show_hover(("relay_estimate", earliest_ms, code), pointer_time, pointer_y, text, event)
                 return True
         return False
 
