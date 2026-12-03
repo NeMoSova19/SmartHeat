@@ -133,13 +133,48 @@ class TemperatureHistoryTest(unittest.TestCase):
                          [(BASE_UTC_S * 1000, "RELAY_ON", "pid_pulse"),
                           ((BASE_UTC_S + 10) * 1000, "RELAY_OFF", "pid_idle")])
 
+    def test_estimates_include_overlapping_ranges_and_yield_to_exact_history(self):
+        stamp = BASE_UTC_S * 1000
+        on = (stamp - 10_000, stamp + 10_000, "RELAY_ON", stamp)
+        off = (stamp + 20_000, stamp + 60_000, "RELAY_OFF", None)
+        self.history.save_relay_estimates("remote-esp", [on, off])
+        self.history.save_relay_estimates("remote-esp", [on, off])
+        self.assertEqual(self.history.oldest_timestamp("remote-esp", []), on[0])
+        self.assertEqual(self.history.relay_events("remote-esp", on[0], off[1]), [])
+        self.assertEqual(self.history.relay_estimates("remote-esp", on[0], off[1]), [on, off])
+        self.assertEqual(self.history.relay_estimates("remote-esp", stamp + 40_000, stamp + 45_000), [off])
+        self.assertEqual(self.history.relay_estimates("other-esp", on[0], off[1]), [])
+
+        recorded_off = {"sequence": 0, "uptime_s": 30, "utc_s": BASE_UTC_S + 30,
+                        "code": "RELAY_OFF", "reason": "setpoint_met"}
+        self.history.import_page("192.0.2.10", None, page(1, 0, 0, 1, [recorded_off]), None, "events")
+        self.assertEqual(self.history.relay_estimates("remote-esp", on[0], off[1],
+                                                     legacy_controller="192.0.2.10"), [on])
+
+    def test_plot_draws_estimated_range_without_inventing_a_timestamp(self):
+        stamp = BASE_UTC_S * 1000
+        axes = Figure().add_subplot()
+        legend = []
+        chart = SimpleNamespace(axes=axes, date_number=lambda ms: ms - stamp, estimates=[
+            (stamp, stamp + 30_000, "RELAY_ON", stamp + 25_000),
+            (stamp + 60_000, stamp + 90_000, "RELAY_OFF", None),
+        ])
+        TemperatureChart.draw_relay_estimates(chart, legend)
+        self.assertEqual([entry[1] for entry in legend], ["Оценка ВКЛ", "Оценка ВЫКЛ"])
+        self.assertEqual(len(axes.patches), 2)
+        self.assertEqual(len(axes.lines), 1)
+        self.assertEqual(list(axes.lines[0].get_xdata()), [25_000])
+
     def test_cutoff_preserves_boundary_and_prevents_reimport(self):
         cutoff_ms = BASE_UTC_S * 1000
         samples = [sample(0, 10, BASE_UTC_S - 1), sample(1, 11, BASE_UTC_S), sample(2, 41, BASE_UTC_S + 30)]
         events = [{**row, "code": "RELAY_ON", "reason": "pid_pulse"} for row in samples]
         self.history.import_page("esp", None, page(1, 0, 0, 3, samples), None)
         self.history.import_page("esp", None, page(1, 0, 0, 3, events), None, "events")
-        self.assertEqual(self.history.discard_before(cutoff_ms), (1, 1))
+        old_estimate = (cutoff_ms - 1000, cutoff_ms + 500, "RELAY_OFF", None)
+        new_estimate = (cutoff_ms, cutoff_ms + 10_000, "RELAY_OFF", None)
+        self.history.save_relay_estimates("esp", [old_estimate, new_estimate])
+        self.assertEqual(self.history.discard_before(cutoff_ms), (1, 2))
 
         reopened = TemperatureHistory(self.path)
         self.addCleanup(reopened.close)
@@ -154,6 +189,8 @@ class TemperatureHistoryTest(unittest.TestCase):
         self.assertEqual(reopened.series([NODE], 0, cutoff_ms + MINUTE_MS, "humidity")[NODE], [])
         relay = reopened.relay_events("esp", 0, cutoff_ms + MINUTE_MS)
         self.assertEqual([row[0] for row in relay], [cutoff_ms, cutoff_ms + 30_000])
+        reopened.save_relay_estimates("esp", [old_estimate])
+        self.assertEqual(reopened.relay_estimates("esp", 0, cutoff_ms + MINUTE_MS), [new_estimate])
 
     def test_plot_interpolates_between_humidity_samples_outside_view(self):
         rows = [

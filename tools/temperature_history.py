@@ -105,6 +105,16 @@ class TemperatureHistory:
                 CREATE INDEX IF NOT EXISTS relay_events_time ON relay_events (controller, occurred_ms)
             """)
             self.connection.execute("""
+                CREATE TABLE IF NOT EXISTS relay_estimates (
+                    controller TEXT NOT NULL,
+                    earliest_ms INTEGER NOT NULL,
+                    latest_ms INTEGER NOT NULL CHECK (latest_ms > earliest_ms),
+                    code TEXT NOT NULL CHECK (code IN ('RELAY_ON', 'RELAY_OFF')),
+                    estimate_ms INTEGER CHECK (estimate_ms BETWEEN earliest_ms AND latest_ms),
+                    PRIMARY KEY (controller, earliest_ms, code)
+                )
+            """)
+            self.connection.execute("""
                 CREATE TABLE IF NOT EXISTS history_cutoff (
                     id INTEGER PRIMARY KEY CHECK (id = 1),
                     cutoff_ms INTEGER NOT NULL
@@ -118,6 +128,11 @@ class TemperatureHistory:
             self.connection.execute("""
                 CREATE TRIGGER IF NOT EXISTS keep_recent_relay_events BEFORE INSERT ON relay_events
                 WHEN NEW.occurred_ms < (SELECT cutoff_ms FROM history_cutoff WHERE id = 1)
+                BEGIN SELECT RAISE(IGNORE); END
+            """)
+            self.connection.execute("""
+                CREATE TRIGGER IF NOT EXISTS keep_recent_relay_estimates BEFORE INSERT ON relay_estimates
+                WHEN NEW.earliest_ms < (SELECT cutoff_ms FROM history_cutoff WHERE id = 1)
                 BEGIN SELECT RAISE(IGNORE); END
             """)
 
@@ -134,7 +149,8 @@ class TemperatureHistory:
             cutoff_ms = self.cutoff_ms()
             samples = self.connection.execute("DELETE FROM temperatures WHERE received_ms < ?", (cutoff_ms,))
             events = self.connection.execute("DELETE FROM relay_events WHERE occurred_ms < ?", (cutoff_ms,))
-        return samples.rowcount, events.rowcount
+            estimates = self.connection.execute("DELETE FROM relay_estimates WHERE earliest_ms < ?", (cutoff_ms,))
+        return samples.rowcount, events.rowcount + estimates.rowcount
 
     def record(self, sensors, observed_ms):
         samples = [
@@ -223,6 +239,28 @@ class TemperatureHistory:
             ORDER BY occurred_ms, boot_id, sequence
         """, (controller, legacy_controller, start_ms, end_ms)).fetchall()
 
+    def save_relay_estimates(self, controller, estimates):
+        with self.connection:
+            self.connection.executemany("""
+                INSERT INTO relay_estimates (controller, earliest_ms, latest_ms, code, estimate_ms)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT (controller, earliest_ms, code) DO UPDATE SET
+                    latest_ms = excluded.latest_ms, estimate_ms = excluded.estimate_ms
+            """, ((controller, *estimate) for estimate in estimates))
+
+    def relay_estimates(self, controller, start_ms, end_ms, *, legacy_controller=None):
+        return self.connection.execute("""
+            SELECT earliest_ms, latest_ms, code, estimate_ms
+            FROM relay_estimates AS estimate
+            WHERE controller IN (:controller, :legacy) AND earliest_ms <= :end AND latest_ms >= :start
+              AND NOT EXISTS (
+                  SELECT 1 FROM relay_events AS event
+                  WHERE event.controller IN (:controller, :legacy) AND event.code = estimate.code
+                    AND event.occurred_ms BETWEEN estimate.earliest_ms AND estimate.latest_ms
+              )
+            ORDER BY earliest_ms, code
+        """, {"controller": controller, "legacy": legacy_controller, "start": start_ms, "end": end_ms}).fetchall()
+
     def series(self, node_ids, start_ms, end_ms, metric="temperature", *, chart_padding_ms=None):
         column = METRICS[metric][2]
         start, end = ":start", ":end"
@@ -253,6 +291,8 @@ class TemperatureHistory:
         bounds = [self.connection.execute("SELECT MIN(received_ms) FROM temperatures WHERE node_id = ?",
                                           (node_id,)).fetchone()[0] for node_id in node_ids]
         bounds.append(self.connection.execute("SELECT MIN(occurred_ms) FROM relay_events WHERE controller = ?",
+                                              (controller,)).fetchone()[0])
+        bounds.append(self.connection.execute("SELECT MIN(earliest_ms) FROM relay_estimates WHERE controller = ?",
                                               (controller,)).fetchone()[0])
         return min((stamp for stamp in bounds if stamp is not None), default=None)
 
@@ -563,7 +603,7 @@ class TemperatureChart(ttk.Frame):
         }
         pre_roll_ms = max((window_ms for _, window_ms in active_smoothing.values()), default=0)
         try:
-            series, events = {}, []
+            series, events, estimates = {}, [], []
             oldest = self.history.oldest_timestamp(self.controller, self.node_ids) if self.history else None
             if self.history is not None and self.legacy_controller is not None:
                 previous = self.history.oldest_timestamp(self.legacy_controller, self.node_ids)
@@ -579,6 +619,8 @@ class TemperatureChart(ttk.Frame):
                                              chart_padding_ms=pre_roll_ms)
                 events = self.history.relay_events(self.controller, start_ms, end_ms,
                                                    legacy_controller=self.legacy_controller)
+                estimates = self.history.relay_estimates(self.controller, start_ms, end_ms,
+                                                         legacy_controller=self.legacy_controller)
         except sqlite3.Error:
             self.status.set("Не удалось прочитать историю")
             return
@@ -586,6 +628,7 @@ class TemperatureChart(ttk.Frame):
         self.later.state(["!disabled" if end_ms < now else "disabled"])
         self.latest.state(["!disabled" if end_ms < now else "disabled"])
         self.events = events
+        self.estimates = estimates
         self.event_times = [self.date_number(stamp) for stamp, _, _ in events]
         self.status.set("")
         axes = self.axes
@@ -643,12 +686,28 @@ class TemperatureChart(ttk.Frame):
                 axes.plot(timestamps, [RELAY_MARKER_Y] * len(timestamps), linestyle="none", marker=marker,
                           markersize=5, color=color, label=label, transform=transform)
                 legend.append((None, label, color, "▲" if marker == "^" else "▼"))
+        self.draw_relay_estimates(legend)
         self.update_legend(legend)
         self.cursor = axes.axvline(0, color=MUTED, linewidth=0.8, linestyle="--", visible=False)
         self.annotation = axes.annotate(
             "", (0, 0), xytext=(10, 12), textcoords="offset points", color=TEXT, fontsize=9,
             bbox={"facecolor": CONTROL, "edgecolor": EDGE, "boxstyle": "square,pad=0.5"}, visible=False)
         self.canvas.draw_idle()
+
+    def draw_relay_estimates(self, legend):
+        transform = self.axes.get_xaxis_transform()
+        codes = set()
+        for earliest_ms, latest_ms, code, estimate_ms in self.estimates:
+            label, color, marker, _ = RELAY_STYLES[code]
+            left, right = self.date_number(earliest_ms), self.date_number(latest_ms)
+            self.axes.axvspan(left, right, facecolor=color, edgecolor="none", alpha=0.22, zorder=1)
+            self.axes.hlines(RELAY_MARKER_Y, left, right, color=color, linewidth=2, transform=transform)
+            if estimate_ms is not None:
+                self.axes.plot(self.date_number(estimate_ms), RELAY_MARKER_Y, linestyle="none", marker=marker,
+                               markersize=6, markerfacecolor=SURFACE, markeredgecolor=color, transform=transform)
+            if code not in codes:
+                codes.add(code)
+                legend.append((None, f"Оценка {label.removeprefix('Запрос ')}", color, "▧"))
 
     def draw_series(self, key, points, label, color, linestyle, glyph, legend, values):
         legend.append((key, label, color, glyph))
@@ -748,6 +807,9 @@ class TemperatureChart(ttk.Frame):
                 self.show_hover(("relay", nearest_event), timestamp, event.ydata, text, event)
                 return
 
+        _, marker_y = self.axes.get_xaxis_transform().transform((event.xdata, RELAY_MARKER_Y))
+        if (nearest is None or abs(marker_y - event.y) <= 10) and self.hover_relay_estimate(event):
+            return
         if nearest is None:
             self.clear_hover()
         else:
@@ -756,6 +818,23 @@ class TemperatureChart(ttk.Frame):
             formatted = f"{value / 100:.2f}".replace(".", ",")
             text = f"{label}\n{stamp}  ·  {formatted} {METRICS[self.metric][1]}"
             self.show_hover((key, received_ms), timestamp, value / 100, text, event)
+
+    def hover_relay_estimate(self, event):
+        transform = self.axes.get_xaxis_transform()
+        for earliest_ms, latest_ms, code, estimate_ms in self.estimates:
+            left, _ = transform.transform((self.date_number(earliest_ms), 0))
+            right, _ = transform.transform((self.date_number(latest_ms), 0))
+            if left - 4 <= event.x <= right + 4:
+                label = RELAY_STYLES[code][0].removeprefix("Запрос ")
+                start = datetime.fromtimestamp(earliest_ms / 1000).strftime("%d.%m %H:%M:%S")
+                end = datetime.fromtimestamp(latest_ms / 1000).strftime("%d.%m %H:%M:%S")
+                text = f"Оценка {label} по телеметрии\nМежду {start} и {end}"
+                if estimate_ms is not None:
+                    stamp = datetime.fromtimestamp(estimate_ms / 1000).strftime("%H:%M:%S")
+                    text += f"\nОколо {stamp}"
+                self.show_hover(("relay_estimate", earliest_ms, code), event.xdata, event.ydata, text, event)
+                return True
+        return False
 
     def show_hover(self, key, timestamp, value, text, event):
         if self.hover_at == key:
