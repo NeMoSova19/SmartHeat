@@ -2,12 +2,18 @@
 
 mod archive;
 mod chart;
+mod live;
+mod panels;
+mod smoothing;
+mod worker;
 
-use std::{collections::BTreeMap, env, path::PathBuf};
+use std::{collections::BTreeMap, env, ffi::OsString, path::PathBuf, time::Duration};
 
 use archive::Archive;
 use chrono::{Local, TimeZone};
 use eframe::egui::{self, Color32, RichText};
+use live::{Live, Panel, text};
+use serde_json::json;
 
 const MINUTE: i64 = 60_000;
 const PERIODS: [(i64, &str); 7] = [
@@ -46,6 +52,10 @@ struct Options {
     archive: Option<PathBuf>,
     names: BTreeMap<String, String>,
     check: bool,
+    offline: bool,
+    local: Option<String>,
+    remote: Option<String>,
+    python: Option<OsString>,
 }
 
 impl Options {
@@ -65,8 +75,23 @@ impl Options {
                     options.names.insert(id, name);
                 }
                 Some("--check-archive") => options.check = true,
+                Some("--archive-only") => options.offline = true,
+                Some("--local") => {
+                    options.local = Some(
+                        value()?
+                            .to_string_lossy()
+                            .parse::<std::net::Ipv4Addr>()
+                            .map_err(|_| "Укажите IPv4 для --local")?
+                            .to_string(),
+                    )
+                }
+                Some("--remote") => options.remote = Some(value()?.to_string_lossy().into_owned()),
+                Some("--python") => options.python = Some(value()?),
                 _ => return Err(format!("Неизвестный параметр {argument:?}")),
             }
+        }
+        if options.local.is_some() && options.remote.is_some() {
+            return Err("Выберите только один способ подключения".into());
         }
         Ok(options)
     }
@@ -94,12 +119,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         return Ok(());
     }
-    let mut monitor = Monitor::new(path, options.names);
-    monitor.reload();
+    let path = std::path::absolute(path)?;
+    let worker = worker::Worker::spawn(
+        path.clone(),
+        options.python.unwrap_or_else(|| "python".into()),
+    );
+    let live = Live::new(
+        worker,
+        options.offline,
+        json!({
+            "archive": path, "local": options.local, "server": options.remote, "auto": true
+        }),
+    );
+    let monitor = Monitor::new(path, options.names, live);
     let native = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1160.0, 710.0])
-            .with_min_inner_size([820.0, 570.0]),
+            .with_min_inner_size([820.0, 570.0])
+            .with_maximized(true),
         ..Default::default()
     };
     eframe::run_native(
@@ -144,10 +181,12 @@ struct Monitor {
     end: i64,
     drag_end: i64,
     error: Option<String>,
+    live: Live,
+    smoothing: smoothing::Smoothing,
 }
 
 impl Monitor {
-    fn new(path: PathBuf, names: BTreeMap<String, String>) -> Self {
+    fn new(path: PathBuf, names: BTreeMap<String, String>, live: Live) -> Self {
         Self {
             path,
             names,
@@ -158,14 +197,25 @@ impl Monitor {
             end: 0,
             drag_end: 0,
             error: None,
+            live,
+            smoothing: smoothing::Smoothing::default(),
         }
     }
 
-    fn reload(&mut self) {
-        match Archive::load(&self.path) {
+    fn replace_archive(&mut self, result: Result<Archive, String>) {
+        let latest = self
+            .archive
+            .bounds
+            .is_none_or(|(_, latest)| self.end == latest);
+        match result {
             Ok(archive) => {
                 self.archive = archive;
-                self.latest();
+                if latest {
+                    self.latest();
+                } else {
+                    self.clamp_end();
+                }
+                self.smoothing.clear_cache();
                 self.error = None;
             }
             Err(error) => self.error = Some(format!("Не удалось прочитать архив. {error}")),
@@ -194,48 +244,134 @@ impl Monitor {
                     .color(color(0xe9f3ff)),
             );
             ui.separator();
-            ui.label(RichText::new("Локальный архив").color(color(0xa6f6e5)));
+            let (source, ink) = if self.live.online() {
+                (
+                    if self.live.remote() {
+                        "В сети · Sova ID"
+                    } else {
+                        "В сети · локально"
+                    },
+                    0xa6f6e5,
+                )
+            } else if self.live.offline {
+                ("Локальный архив", 0xa6b3c5)
+            } else if self.live.remote() && !self.live.signed_in {
+                ("Требуется вход", 0xffd18e)
+            } else if self.live.target.is_empty() && self.live.configured {
+                ("Выберите подключение", 0xffd18e)
+            } else if !self.live.snapshot.is_null() || self.live.link_error.is_some() {
+                ("Не в сети", 0xff9a91)
+            } else {
+                ("Подключение…", 0xa6b3c5)
+            };
+            ui.label(RichText::new(source).color(color(ink)));
+            let controller = text(&self.live.snapshot, "name");
+            if !controller.is_empty() {
+                ui.label(controller);
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .button("Обновить архив")
                     .on_hover_text(self.path.display().to_string())
                     .clicked()
                 {
-                    self.reload();
+                    self.live.refresh_archive();
                 }
             });
         });
+        self.toolbar(ui);
         ui.add_space(7.0);
-        ui.horizontal_wrapped(|ui| {
-            for (index, sensor) in self.archive.sensors.iter().enumerate() {
-                egui::Frame::new()
-                    .fill(color(0x1b222e))
-                    .corner_radius(10)
-                    .inner_margin(10)
-                    .show(ui, |ui| {
-                        ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new(self.names.get(&sensor.id).unwrap_or(&sensor.id))
-                                    .strong(),
-                            )
-                            .on_hover_text(&sensor.id);
-                            ui.horizontal(|ui| {
-                                for (metric, points) in sensor.series.iter().enumerate() {
-                                    let value = points.last().map_or_else(
-                                        || "—".to_owned(),
-                                        |point| format!("{:.1} {}", point.value, UNITS[metric]),
-                                    );
-                                    ui.label(
-                                        RichText::new(value)
-                                            .size(20.0)
-                                            .color(series_color(index, metric)),
-                                    );
-                                }
+        egui::ScrollArea::vertical()
+            .id_salt("sensor-cards")
+            .max_height(145.0)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let satellites = self.live.satellites();
+                    if !satellites.is_empty() {
+                        let observed = self.live.snapshot["observed_ms"]
+                            .as_i64()
+                            .unwrap_or_default();
+                        for (fallback, sensor) in satellites.iter().enumerate() {
+                            let id = text(sensor, "node_id");
+                            let index = self
+                                .archive
+                                .sensors
+                                .iter()
+                                .position(|node| node.id == id)
+                                .unwrap_or(fallback);
+                            let indicators = [
+                                sensor["temperature_centi_c"].as_f64(),
+                                sensor["humidity_centi_pct"].as_f64(),
+                            ];
+                            let age = sensor["age_ms"].as_i64().map(|age| {
+                                age + (Local::now().timestamp_millis() - observed).max(0)
                             });
-                        });
+                            let sensor_state = match (self.live.online(), text(sensor, "status")) {
+                                (false, _) => "Последние данные",
+                                (_, "fresh") => "Замер",
+                                (_, "stale") => "Данные устарели",
+                                (_, "sensor_error") => "Ошибка датчика",
+                                (_, "waiting") => "Ожидаем замер",
+                                (_, status) => status,
+                            };
+                            let detail = age.map_or_else(
+                                || sensor_state.to_owned(),
+                                |age| format!("{sensor_state} · {} с назад", age / 1000),
+                            );
+                            self.card(
+                                ui,
+                                index,
+                                id,
+                                indicators.map(|value| value.map(|scaled| scaled / 100.0)),
+                                &detail,
+                            );
+                        }
+                    } else {
+                        for (index, sensor) in self.archive.sensors.iter().enumerate() {
+                            let values = std::array::from_fn(|metric| {
+                                sensor.series[metric]
+                                    .last()
+                                    .map(|point| f64::from(point.value))
+                            });
+                            self.card(ui, index, &sensor.id, values, "Из архива");
+                        }
+                    }
+                })
+            });
+    }
+
+    fn card(
+        &self,
+        ui: &mut egui::Ui,
+        index: usize,
+        id: &str,
+        values: [Option<f64>; 2],
+        detail: &str,
+    ) {
+        egui::Frame::new()
+            .fill(color(0x1b222e))
+            .corner_radius(10)
+            .inner_margin(10)
+            .show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(self.names.get(id).map_or(id, String::as_str)).strong())
+                        .on_hover_text(id);
+                    ui.horizontal(|ui| {
+                        for (metric, point) in values.iter().enumerate() {
+                            let value = point.map_or_else(
+                                || "—".to_owned(),
+                                |point| format!("{:.1} {}", point, UNITS[metric]),
+                            );
+                            ui.label(
+                                RichText::new(value)
+                                    .size(20.0)
+                                    .color(series_color(index, metric)),
+                            );
+                        }
                     });
-            }
-        });
+                    ui.small(RichText::new(detail).color(color(0xa6b3c5)));
+                });
+            });
     }
 
     fn controls(&mut self, ui: &mut egui::Ui) {
@@ -270,6 +406,9 @@ impl Monitor {
             if ui.button("К последним").clicked() {
                 self.latest();
             }
+            if ui.button("Сглаживание…").clicked() {
+                self.open_panel(Panel::Smoothing);
+            }
         });
         self.clamp_end();
         ui.horizontal_wrapped(|ui| {
@@ -297,6 +436,11 @@ impl Monitor {
 
 impl eframe::App for Monitor {
     fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+        self.service();
+        context.request_repaint_after(Duration::from_millis(200));
+        if self.live.uploading() && context.input(|input| input.viewport().close_requested()) {
+            context.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
         egui::CentralPanel::default()
             .frame(egui::Frame::central_panel(&context.style()).inner_margin(20))
             .show(context, |ui| {
@@ -304,10 +448,19 @@ impl eframe::App for Monitor {
                 if let Some(error) = &self.error {
                     ui.colored_label(color(0xff9a91), error);
                 }
+                if let Some(error) = self
+                    .live
+                    .link_error
+                    .as_ref()
+                    .or(self.live.history_error.as_ref())
+                {
+                    ui.colored_label(color(0xffbc8e), error);
+                }
                 ui.add_space(12.0);
                 ui.label(RichText::new("История датчиков").size(21.0).strong());
                 self.controls(ui);
                 self.show_chart(ui);
             });
+        self.show_panels(context);
     }
 }

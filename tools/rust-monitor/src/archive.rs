@@ -2,8 +2,6 @@ use std::{collections::BTreeMap, path::Path, time::Duration};
 
 use rusqlite::{Connection, OpenFlags, Result};
 
-const HISTORY_LIMIT_MS: i64 = 48 * 60 * 60 * 1_000;
-
 #[derive(Clone, Copy)]
 pub struct Point {
     pub time: i64,
@@ -20,6 +18,7 @@ pub struct Relay {
     pub end: Option<i64>,
     pub estimate: Option<i64>,
     pub on: bool,
+    pub reason: String,
 }
 
 #[derive(Default)]
@@ -42,10 +41,6 @@ impl Archive {
             connection.query_row("SELECT MAX(received_ms) FROM temperatures", [], |row| {
                 row.get(0)
             })?;
-        let Some(latest) = latest else {
-            return Ok(Self::default());
-        };
-        let cutoff = latest - HISTORY_LIMIT_MS;
         let has_humidity: bool = connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('temperatures') WHERE name = 'humidity_centi_pct')",
             [],
@@ -58,11 +53,11 @@ impl Archive {
         };
         let mut query = connection.prepare(&format!(
             "SELECT node_id, received_ms, temperature_centi_c, {humidity} FROM temperatures
-             WHERE received_ms >= ?1 ORDER BY node_id, received_ms"
+             ORDER BY node_id, received_ms"
         ))?;
-        let mut rows = query.query([cutoff])?;
+        let mut rows = query.query([])?;
         let mut sensors = BTreeMap::<String, [Vec<Point>; 2]>::new();
-        let mut earliest = latest;
+        let mut earliest = i64::MAX;
         while let Some(row) = rows.next()? {
             let time = row.get(1)?;
             earliest = earliest.min(time);
@@ -80,15 +75,24 @@ impl Archive {
             .into_iter()
             .map(|(id, series)| Sensor { id, series })
             .collect();
+        let relays = load_relays(connection)?;
+        let first = relays
+            .first()
+            .map_or(earliest, |relay| earliest.min(relay.start));
+        let last_relay = relays
+            .iter()
+            .map(|relay| relay.end.unwrap_or(relay.start))
+            .max();
+        let last = latest.into_iter().chain(last_relay).max();
         Ok(Self {
             sensors,
-            relays: load_relays(connection, cutoff)?,
-            bounds: Some((earliest, latest)),
+            relays,
+            bounds: last.map(|last| (first, last)),
         })
     }
 }
 
-fn load_relays(connection: &Connection, cutoff: i64) -> Result<Vec<Relay>> {
+fn load_relays(connection: &Connection) -> Result<Vec<Relay>> {
     let has_table = |name| {
         connection.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
@@ -100,15 +104,16 @@ fn load_relays(connection: &Connection, cutoff: i64) -> Result<Vec<Relay>> {
     let mut relays = Vec::new();
     if confirmed {
         let mut query = connection.prepare(
-            "SELECT MIN(occurred_ms), code = 'RELAY_ON' FROM relay_events
-             WHERE occurred_ms >= ?1 AND code IN ('RELAY_ON', 'RELAY_OFF') GROUP BY boot_id, sequence, code",
+            "SELECT MIN(occurred_ms), code = 'RELAY_ON', reason FROM relay_events
+             WHERE code IN ('RELAY_ON', 'RELAY_OFF') GROUP BY boot_id, sequence, code",
         )?;
-        for row in query.query_map([cutoff], |row| {
+        for row in query.query_map([], |row| {
             Ok(Relay {
                 start: row.get(0)?,
                 end: None,
                 estimate: None,
                 on: row.get(1)?,
+                reason: row.get(2)?,
             })
         })? {
             relays.push(row?);
@@ -123,14 +128,15 @@ fn load_relays(connection: &Connection, cutoff: i64) -> Result<Vec<Relay>> {
         };
         let mut query = connection.prepare(&format!(
             "SELECT earliest_ms, latest_ms, estimate_ms, code = 'RELAY_ON' FROM relay_estimates estimate
-             WHERE latest_ms >= ?1{exclude_exact}"
+             WHERE 1{exclude_exact}"
         ))?;
-        for row in query.query_map([cutoff], |row| {
+        for row in query.query_map([], |row| {
             Ok(Relay {
                 start: row.get(0)?,
                 end: row.get(1)?,
                 estimate: row.get(2)?,
                 on: row.get(3)?,
+                reason: String::new(),
             })
         })? {
             relays.push(row?);
@@ -150,8 +156,8 @@ mod tests {
         db.execute_batch(
             "CREATE TABLE temperatures(node_id, received_ms, temperature_centi_c);
              INSERT INTO temperatures VALUES ('sensor', 1000, 2125), ('sensor', 1100, 2150);
-             CREATE TABLE relay_events(controller, boot_id, sequence, occurred_ms, code);
-             INSERT INTO relay_events VALUES ('remote', 7, 0, 1020, 'RELAY_ON'), ('lan', 7, 0, 1020, 'RELAY_ON');
+             CREATE TABLE relay_events(controller, boot_id, sequence, occurred_ms, code, reason);
+             INSERT INTO relay_events VALUES ('remote', 7, 0, 1020, 'RELAY_ON', 'below_setpoint'), ('lan', 7, 0, 1020, 'RELAY_ON', 'below_setpoint');
              CREATE TABLE relay_estimates(controller, earliest_ms, latest_ms, estimate_ms, code);
              INSERT INTO relay_estimates VALUES ('remote', 1010, 1030, NULL, 'RELAY_ON'), ('remote', 1040, 1080, NULL, 'RELAY_OFF');",
         )?;

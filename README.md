@@ -8,8 +8,8 @@ SmartHeat заменит существующий термостат кварт�
 
 **Состояние на 3 декабря 2026 года.** ESP32-S3 получает показания от двух
 спутников. [Проверки стенда](docs/11-firmware-setup.md#ble-bench).
-Датчики и команды доступны в [основном Python-мониторе через Sova ID](docs/11-firmware-setup.md#remote-access-setup).
-Отдельно можно попробовать [просмотр истории на Rust](docs/11-firmware-setup.md#rust-monitor-preview).
+Датчики и команды доступны в [настольном мониторе на Rust](docs/11-firmware-setup.md#rust-monitor-preview)
+и [мониторе на Python](docs/11-firmware-setup.md#remote-access-setup).
 Получен [модуль реле для стенда](docs/02-hardware.md#relay-module).
 Мобильное приложение запланировано.
 

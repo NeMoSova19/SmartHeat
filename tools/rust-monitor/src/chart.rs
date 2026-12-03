@@ -2,12 +2,13 @@ use eframe::egui::{self, Align2, FontId, Painter, Pos2, Rect, Sense, Shape, Stro
 
 use crate::{MINUTE, Monitor, UNITS, archive::Point, color, local_time, series_color};
 
-const SAMPLE_GAP_MS: i64 = 90_000;
+pub(crate) const SAMPLE_GAP_MS: i64 = 90_000;
 
 struct Curve<'a> {
     sensor: usize,
     metric: usize,
     name: &'a str,
+    id: &'a str,
     points: &'a [Point],
     low: f32,
     high: f32,
@@ -46,6 +47,7 @@ impl Monitor {
         let x =
             |time| plot.left() + plot.width() * ((time - start) as f64 / self.period as f64) as f32;
         let graph = painter.with_clip_rect(plot);
+        self.smoothing.update(&self.archive, start, self.end);
         draw_time_grid(&painter, plot, start, self.end, x);
         for relay in &self.archive.relays {
             if relay.end.unwrap_or(relay.start) < start || relay.start > self.end {
@@ -83,6 +85,16 @@ impl Monitor {
             counts[curve.metric] += 1;
             draw_scale(&painter, plot, curve, step, axis);
             draw_curve(&graph, plot, curve, x);
+            for (ink, points) in self.smoothing.curves(curve.id, curve.metric) {
+                let stroke = Stroke::new(1.7_f32, color(ink));
+                for run in points.chunk_by(|a, b| b.time - a.time <= SAMPLE_GAP_MS) {
+                    let positions: Vec<_> = run
+                        .iter()
+                        .map(|point| pos2(x(point.time), curve.y(plot, point.value)))
+                        .collect();
+                    graph.extend(Shape::dashed_line(&positions, stroke, 3.0, 4.0));
+                }
+            }
         }
         if curves.is_empty() {
             painter.text(
@@ -96,7 +108,43 @@ impl Monitor {
         if let Some(pointer) = response.hover_pos().filter(|point| plot.contains(*point)) {
             let time = start
                 + (f64::from((pointer.x - plot.left()) / plot.width()) * self.period as f64) as i64;
-            draw_cursor(&painter, plot, pointer, time, &curves);
+            let relay = self
+                .archive
+                .relays
+                .iter()
+                .filter(|relay| {
+                    if let Some(end) = relay.end {
+                        (x(relay.start)..=x(end)).contains(&pointer.x)
+                            && pointer.y >= plot.bottom() - 24.0
+                    } else {
+                        (x(relay.start) - pointer.x).abs() < 5.0
+                    }
+                })
+                .min_by_key(|relay| relay.estimate.unwrap_or(relay.start).abs_diff(time));
+            if let Some(relay) = relay {
+                let direction = if relay.on { "ВКЛ" } else { "ВЫКЛ" };
+                response.clone().on_hover_ui(|ui| {
+                    if let Some(end) = relay.end {
+                        ui.strong(format!("Оценка {direction}"));
+                        ui.label(format!(
+                            "{} — {}",
+                            local_time(relay.start, "%d.%m %H:%M:%S"),
+                            local_time(end, "%d.%m %H:%M:%S")
+                        ));
+                        if let Some(estimate) = relay.estimate {
+                            ui.label(format!("Около {}", local_time(estimate, "%H:%M:%S")));
+                        }
+                    } else {
+                        ui.strong(format!("Запрос {direction}"));
+                        ui.label(local_time(relay.start, "%d.%m.%Y %H:%M:%S"));
+                        if !relay.reason.is_empty() {
+                            ui.label(crate::panels::reason(&relay.reason));
+                        }
+                    }
+                });
+            } else {
+                draw_cursor(&painter, plot, pointer, time, &curves);
+            }
         }
     }
 
@@ -131,6 +179,11 @@ impl Monitor {
                 }
                 let (low, high) = visible
                     .iter()
+                    .chain(
+                        self.smoothing
+                            .curves(&node.id, metric)
+                            .flat_map(|(_, points)| points),
+                    )
                     .fold((f32::INFINITY, f32::NEG_INFINITY), |(low, high), point| {
                         (low.min(point.value), high.max(point.value))
                     });
@@ -139,6 +192,7 @@ impl Monitor {
                     sensor,
                     metric,
                     name: self.names.get(&node.id).unwrap_or(&node.id),
+                    id: &node.id,
                     points: visible,
                     low: low - margin,
                     high: high + margin,
@@ -238,6 +292,20 @@ fn draw_curve(painter: &Painter, plot: Rect, curve: &Curve<'_>, x: impl Fn(i64) 
         } else {
             painter.extend(Shape::dashed_line(&positions, stroke, 5.0, 3.0));
         }
+    }
+    for pair in curve
+        .points
+        .windows(2)
+        .filter(|pair| pair[1].time - pair[0].time > SAMPLE_GAP_MS)
+    {
+        let positions =
+            [pair[0], pair[1]].map(|point| pos2(x(point.time), curve.y(plot, point.value)));
+        painter.extend(Shape::dashed_line(
+            &positions,
+            Stroke::new(1.0_f32, ink.gamma_multiply(0.5)),
+            2.0,
+            3.0,
+        ));
     }
 }
 
