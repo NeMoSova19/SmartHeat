@@ -1,7 +1,7 @@
 set(controller_sources "main.cpp" "satellites.cpp" "wifi.cpp" "lan_api.cpp" "heat_control.cpp" "heat_settings_json.cpp" "history.cpp" "network_time.cpp" "ota.cpp" "remote_access.cpp")
 idf_component_register(SRCS ${controller_sources}
     PRIV_INCLUDE_DIRS "../../common" "${CMAKE_CURRENT_BINARY_DIR}"
-    PRIV_REQUIRES app_update bt esp_driver_gpio esp_event esp_http_server esp_https_server esp_netif esp_timer esp_wifi json lwip mbedtls nvs_flash esp_hw_support spi_flash)
+    PRIV_REQUIRES app_update bt esp_driver_gpio esp_event esp_http_client esp_http_server esp_https_server esp_netif esp_timer esp_wifi json lwip mbedtls nvs_flash esp_hw_support spi_flash)
 
 if(NOT SMARTHEAT_OTA_DIR)
     set(SMARTHEAT_OTA_DIR "$ENV{LOCALAPPDATA}/SmartHeat/ota")
@@ -11,7 +11,7 @@ execute_process(COMMAND "${PYTHON}" "${CMAKE_CURRENT_SOURCE_DIR}/../../../tools/
 if(NOT ota_credentials_result EQUAL 0)
     message(FATAL_ERROR "SmartHeat: OTA credentials preparation failed.")
 endif()
-foreach(file ota-cert.pem ota-key.pem ota-token.txt)
+foreach(file ota-cert.pem ota-key.pem ota-token.txt ota-signing-public.pem)
     target_add_binary_data(${COMPONENT_LIB} "${SMARTHEAT_OTA_DIR}/${file}" TEXT)
 endforeach()
 

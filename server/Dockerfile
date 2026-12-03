@@ -4,7 +4,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt \
     && install -d -o 10001 -g 10001 /data
-COPY main.py storage.py provision.py /app/server/
+COPY main.py storage.py provision.py ota.py /app/server/
 
 USER 10001:10001
 ENV PYTHONDONTWRITEBYTECODE=1

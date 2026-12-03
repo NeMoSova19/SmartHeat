@@ -20,6 +20,7 @@ from monitor_theme import ERROR, MUTED, SURFACE, WARNING, configure_theme
 from regulation_gui import RegulationWindow
 from remote_client import RemoteClient, configured_server
 from remote_monitor import ERRORS as REMOTE_ERRORS, RemoteMonitor, open_remote
+from remote_ota import RemoteOtaWindow
 from telemetry import (
     ControllerError, STATUSES, fetch_event_history, fetch_heat_transitions, fetch_sample_history, fetch_telemetry,
     save_heating,
@@ -621,10 +622,14 @@ class Monitor:
         if history is None:
             export_button.state(["disabled"])
         self.remote_window = None
+        self.ota_window = None
         if allow_remote:
             ttk.Button(header, text="Удалённый доступ", command=self.open_remote).grid(row=0, column=3, padx=(8, 0))
+        if remote:
+            self.ota_button = ttk.Button(header, text="Обновление ESP32", command=self.open_ota, state="disabled")
+            self.ota_button.grid(row=0, column=4, padx=(8, 0))
         self.remote_choice = ttk.Combobox(header, state="readonly", width=37)
-        self.remote_choice.grid(row=1, column=0, columnspan=4, sticky="e", pady=(6, 0))
+        self.remote_choice.grid(row=1, column=0, columnspan=5, sticky="e", pady=(6, 0))
         self.remote_choice.grid_remove()
         self.remote_choice.bind("<<ComboboxSelected>>", lambda _event: self.select_remote_controller())
 
@@ -682,6 +687,14 @@ class Monitor:
     def show_sensor_id(self, _event=None):
         selected = self.table.selection()
         self.sensor_id.configure(text=f"ID {selected[0]}" if selected else "")
+
+    def open_ota(self):
+        if self.remote_id is None or not self.remote.token:
+            return
+        if self.ota_window is not None and self.ota_window.winfo_exists():
+            self.ota_window.lift()
+        else:
+            self.ota_window = RemoteOtaWindow(self.window, self.remote, self.remote_id)
 
     def open_export(self):
         if self.export_window is not None and self.export_window.winfo_exists():
@@ -821,6 +834,9 @@ class Monitor:
         if choice == self.remote_id:
             return
         self.remote_id = choice
+        self.ota_button.state(["!disabled" if choice else "disabled"])
+        if self.ota_window is not None and self.ota_window.winfo_exists():
+            self.ota_window.destroy()
         self.remote_snapshot = None
         self.awaiting_snapshot_after_ms = None
         self.chart.controller = choice or self.remote.base

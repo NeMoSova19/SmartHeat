@@ -18,6 +18,7 @@
 #include "lan_api.h"
 #include "local_config.h"
 #include "network_time.h"
+#include "ota.h"
 #include "regulation.h"
 #include "remote_access.h"
 
@@ -34,6 +35,7 @@ using Json = std::unique_ptr<cJSON, decltype(&cJSON_Delete)>;
 using JsonText = std::unique_ptr<char, decltype(&cJSON_free)>;
 QueueHandle_t messages;
 std::atomic<unsigned> session;
+std::atomic<unsigned> telemetry_session{};
 esp_websocket_client_handle_t socket;
 
 void on_websocket(void *, esp_event_base_t, int32_t event, void *data)
@@ -56,15 +58,17 @@ void on_websocket(void *, esp_event_base_t, int32_t event, void *data)
     xQueueSend(messages, &message, 0);
 }
 
-void send(cJSON *json)
+bool send(cJSON *json)
 {
     if (!json || !esp_websocket_client_is_connected(socket)) {
-        return;
+        return false;
     }
     const JsonText text(cJSON_PrintUnformatted(json), &cJSON_free);
     if (text) {
-        esp_websocket_client_send_text(socket, text.get(), std::strlen(text.get()), pdMS_TO_TICKS(700));
+        const auto size = static_cast<int>(std::strlen(text.get()));
+        return esp_websocket_client_send_text(socket, text.get(), size, pdMS_TO_TICKS(700)) == size;
     }
+    return false;
 }
 
 void send_telemetry()
@@ -76,8 +80,11 @@ void send_telemetry()
         return;
     }
     if (cJSON_AddStringToObject(envelope.get(), "type", "telemetry") &&
-        cJSON_AddBoolToObject(envelope.get(), "full_api", true)) {
-        send(envelope.get());
+        cJSON_AddBoolToObject(envelope.get(), "full_api", true) && add_remote_ota_status(snapshot)) {
+        const auto active_session = session.load();
+        if (send(envelope.get())) {
+            telemetry_session = active_session;
+        }
     }
 }
 
@@ -95,6 +102,16 @@ ControllerReply apply_command(const cJSON *input, const char *type)
         return {nullptr, "expired"};
     }
     const auto deadline = static_cast<int64_t>(expires->valuedouble);
+    if (!std::strcmp(type, "start_ota")) {
+        const auto *job = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(input, "job_id"));
+        const auto *sha256 = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(input, "sha256"));
+        const auto *signature = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(input, "signature"));
+        const auto *size = cJSON_GetObjectItemCaseSensitive(input, "size");
+        if (!cJSON_IsNumber(size) || size->valueint <= 0 || size->valuedouble != size->valueint) {
+            return {nullptr, "ota_invalid_image"};
+        }
+        return {nullptr, begin_remote_ota(job, size->valueint, sha256, signature, deadline)};
+    }
     if (!std::strcmp(type, "controller_request")) {
         const auto *operation = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(input, "operation"));
         const auto *cursor = cJSON_GetObjectItemCaseSensitive(input, "cursor");
@@ -139,6 +156,7 @@ void receive(const Message &message)
     if (!cJSON_IsString(type) ||
         (std::strcmp(type->valuestring, "set_temporary_setpoint") &&
          std::strcmp(type->valuestring, "set_control_enabled") &&
+         std::strcmp(type->valuestring, "start_ota") &&
          std::strcmp(type->valuestring, "controller_request")) ||
         !cJSON_IsString(id) || std::strlen(id->valuestring) != 32 ||
         id->valuestring[std::strspn(id->valuestring, "0123456789abcdef")] ||
@@ -208,6 +226,12 @@ void run(void *)
 bool remote_access_enabled()
 {
     return remote_url[0] != 0;
+}
+
+bool remote_telemetry_ready()
+{
+    const auto active_session = session.load();
+    return active_session && telemetry_session.load() == active_session;
 }
 
 void start_remote_access()

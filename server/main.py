@@ -1,6 +1,7 @@
 """Сервер доступа к SmartHeat по HTTPS и исходящему WSS контроллера."""
 
 import asyncio
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 import json
 import os
@@ -9,11 +10,12 @@ import time
 from typing import Literal
 from uuid import uuid4
 
-from fastapi import FastAPI, Header, HTTPException, Query, Response, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Header, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 import jwt
 from pydantic import BaseModel, ConfigDict, Field
 
 from .storage import Store, digest
+from .ota import CHUNK_SIZE, INSTALLING, MAX_IMAGE, MIN_IMAGE, OTA_ERRORS, Updates
 
 
 CLIENT_LIFETIME_MS = 30 * 86_400_000
@@ -27,7 +29,7 @@ WRITE_OPERATIONS = {"heating": "set_heating", "regulation": "set_regulation",
 DEVICE_RESULTS = {"applied", "clock_unavailable", "storage_failed", "settings_storage_failed", "maintenance",
                   "expired", "schedule_unavailable", "invalid_setpoint", "invalid_settings", "invalid_request",
                   "unsupported_operation", "disable_to_change_mode", "unconfigured", "unknown_satellite",
-                  "response_failed", "invalid_json"}
+                  "response_failed", "invalid_json"} | OTA_ERRORS
 
 
 def now_ms():
@@ -99,6 +101,12 @@ class ControllerWrite(Command):
     payload: dict[str, int | bool | str | None] = Field(max_length=16)
 
 
+class ImageManifest(StrictModel):
+    size: int = Field(strict=True, ge=MIN_IMAGE, le=MAX_IMAGE)
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    signature: str = Field(pattern=r"^(?:[0-9a-f]{2}){8,72}$")
+
+
 @dataclass
 class Device:
     socket: WebSocket
@@ -109,8 +117,25 @@ class Device:
 
 
 def create_app(store, identity):
-    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     devices = {}
+    updates = Updates()
+
+    async def expire_updates():
+        while True:
+            updates.expire(now_ms())
+            await asyncio.sleep(10)
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        expiry = asyncio.create_task(expire_updates())
+        try:
+            yield
+        finally:
+            expiry.cancel()
+            with suppress(asyncio.CancelledError):
+                await expiry
+
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
     @app.middleware("http")
     async def disable_caching(request, call_next):
@@ -318,6 +343,105 @@ def create_app(store, identity):
             "payload": payload.payload,
         }, authorization, full_api=True)
 
+    def ota_view(row):
+        snapshot = json.loads(row["snapshot"]) if row["snapshot"] else {}
+        return snapshot.get("ota")
+
+    def available_for_update(row):
+        if not report(row)["online"]:
+            raise HTTPException(503, "controller_offline")
+        metadata = ota_view(row)
+        if not isinstance(metadata, dict):
+            raise HTTPException(409, "ota_firmware_required")
+        if metadata.get("ready") is not True:
+            raise HTTPException(409, "ota_busy")
+        return metadata
+
+    def owned_job(controller_id, job_id, authorization):
+        current = client(authorization)
+        row = controller(controller_id, current["owner"])
+        updates.expire(now_ms())
+        job = updates.active.get(controller_id)
+        if job is None or job.id != job_id or job.client_id != current["id"]:
+            raise HTTPException(404, "ota_job_not_found")
+        return row, job
+
+    @app.get(ROUTE + "/controllers/{controller_id}/ota")
+    async def ota_status(controller_id: str, authorization: str | None = Header(None)):
+        row = controller(controller_id, client(authorization)["owner"])
+        updates.expire(now_ms())
+        job = updates.active.get(controller_id)
+        return {"online": report(row)["online"], "device": ota_view(row), "job": job.report() if job else None}
+
+    @app.post(ROUTE + "/controllers/{controller_id}/ota", status_code=201)
+    async def create_ota(controller_id: str, payload: ImageManifest, authorization: str | None = Header(None)):
+        current = client(authorization)
+        row = controller(controller_id, current["owner"])
+        available_for_update(row)
+        return updates.create(controller_id, current["id"], payload.size, payload.sha256,
+                              payload.signature, now_ms()).report()
+
+    @app.put(ROUTE + "/controllers/{controller_id}/ota/{job_id}/image")
+    async def append_ota(controller_id: str, job_id: str, request: Request,
+                         offset: int = Query(ge=0, le=MAX_IMAGE), authorization: str | None = Header(None)):
+        _, job = owned_job(controller_id, job_id, authorization)
+        data = bytearray()
+        async for part in request.stream():
+            if len(data) + len(part) > CHUNK_SIZE:
+                raise HTTPException(413, "ota_chunk_too_large")
+            data.extend(part)
+        if not data:
+            raise HTTPException(422, "ota_empty_chunk")
+        _, job = owned_job(controller_id, job_id, authorization)
+        job.append(offset, data)
+        return job.report()
+
+    @app.delete(ROUTE + "/controllers/{controller_id}/ota/{job_id}", status_code=204)
+    async def cancel_ota(controller_id: str, job_id: str, authorization: str | None = Header(None)):
+        _, job = owned_job(controller_id, job_id, authorization)
+        if job.phase != "staging":
+            raise HTTPException(409, "ota_not_staging")
+        del updates.active[controller_id]
+        return Response(status_code=204)
+
+    @app.post(ROUTE + "/controllers/{controller_id}/ota/{job_id}/start", status_code=202)
+    async def start_ota(controller_id: str, job_id: str, authorization: str | None = Header(None)):
+        row, job = owned_job(controller_id, job_id, authorization)
+        if job.phase != "staging":
+            return job.report()
+        metadata = available_for_update(row)
+        job.prepare(metadata.get("elf_sha256"), now_ms())
+        try:
+            await exchange(controller_id, job.id, {
+                "type": "start_ota", "job_id": job.id, "size": job.size, "sha256": job.sha256,
+                "signature": job.signature,
+            }, authorization)
+        except HTTPException as error:
+            if error.detail == "controller_busy":
+                job.phase = "staging"
+                raise
+            if error.status_code != 504:
+                job.finish("failed", now_ms(), error.detail)
+        return job.report()
+
+    @app.get(ROUTE + "/ota/images/{job_id}")
+    async def download_ota(job_id: str, authorization: str | None = Header(None)):
+        token = bearer(authorization, 128)
+        if not token:
+            raise HTTPException(401, "device_required")
+        with store.open() as db:
+            row = db.execute("SELECT id FROM controllers WHERE device_key=?", (digest(token),)).fetchone()
+        if row is None:
+            raise HTTPException(401, "invalid_device")
+        updates.expire(now_ms())
+        job = updates.active.get(row["id"])
+        if job is None or job.id != job_id or job.phase not in INSTALLING or not job.image:
+            raise HTTPException(404, "ota_image_not_found")
+        image = bytes(job.image)
+        job.image.clear()
+        job.phase = "downloading"
+        return Response(image, media_type="application/octet-stream", headers={"X-Accel-Buffering": "no"})
+
     @app.websocket("/ws/device")
     async def device_socket(socket: WebSocket):
         token = bearer(socket.headers.get("authorization"), 128)
@@ -351,6 +475,9 @@ def create_app(store, identity):
                     if device.full_api:
                         snapshot["full_api"] = True
                     store.save_snapshot(controller_id, now_ms(), snapshot)
+                    job = updates.active.get(controller_id)
+                    if job:
+                        job.observe(snapshot.get("ota"), now_ms())
                 elif (message.get("type") == "result" and device.pending is not None
                       and not device.pending.done() and message.get("id") == device.pending_id):
                     result = message.get("result")

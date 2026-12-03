@@ -51,8 +51,11 @@ class RejectRedirects(HTTPRedirectHandler):
 def request(url, method="GET", token=None, data=None, form=False):
     headers = {"Accept": "application/json"}
     if data is not None:
-        headers["Content-Type"] = "application/x-www-form-urlencoded" if form else "application/json"
-        data = (urlencode(data) if form else json.dumps(data)).encode("utf-8")
+        if isinstance(data, bytes):
+            headers["Content-Type"] = "application/octet-stream"
+        else:
+            headers["Content-Type"] = "application/x-www-form-urlencoded" if form else "application/json"
+            data = (urlencode(data) if form else json.dumps(data)).encode("utf-8")
     if token:
         headers["Authorization"] = f"Bearer {token}"
     try:

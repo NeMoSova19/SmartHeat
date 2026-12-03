@@ -58,6 +58,9 @@ if ($Board -eq 'controller') {
     switch ($Action) {
         'build' {
             Invoke-Checked cmake @('--build', $build)
+            Invoke-Checked $python @((Join-Path $sourceRoot 'tools/ota_sign.py'),
+                (Join-Path $build 'smartheat_controller.bin'), $controllerConfig,
+                (Join-Path $localRoot 'ota/ota-signing-key.pem'))
         }
         'menuconfig' {
             Invoke-Checked cmake @('--build', $build, '--target', 'menuconfig')
