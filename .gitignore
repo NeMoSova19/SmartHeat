@@ -79,6 +79,7 @@ venv/
 __pycache__/
 *.py[cod]
 node_modules/
+target/
 
 # Локальные файлы ОС
 .DS_Store
