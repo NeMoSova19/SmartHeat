@@ -11,7 +11,7 @@ from telemetry import fetch_event_history, fetch_sample_history
 from temperature_history import MINUTE_MS, TemperatureChart, TemperatureHistory, smooth_points
 
 
-NODE = "50:F8:AD:00:00:01"
+NODE = "02:00:00:00:00:01"
 BASE_UTC_S = 1_796_175_000
 
 

@@ -1,4 +1,5 @@
 # Локальные настройки и секреты
+/.smartheat-local/
 .env
 .env.*
 !.env.example
@@ -6,6 +7,8 @@ controller.local.json
 secrets/
 *.key
 *.pem
+*.pfx
+*.p12
 ota-token.txt
 
 # Каталоги сборки и локальная конфигурация
@@ -20,6 +23,7 @@ CMakeUserPresets.json
 
 # Образы прошивок и результаты компиляции
 *.bin
+*.bin.sig
 *.hex
 *.elf
 *.map

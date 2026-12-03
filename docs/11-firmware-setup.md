@@ -81,7 +81,7 @@ SDK спутника установлен в `%LOCALAPPDATA%\SmartHeat\ch592-sdk
 в USB-журнале контроллера.
 
 ```powershell
-python .\tools\telemetry.py 192.168.0.78
+python .\tools\telemetry.py 192.0.2.10
 ```
 
 Клиент использует стандартную библиотеку Python, опрашивает
@@ -209,9 +209,9 @@ NimBLE, HTTPS, двухслотовая OTA и откат загрузчика. 
 его по [локальному OTA API](03-communication.md#ota). Подставьте текущий IP контроллера.
 
 ```powershell
-python .\tools\ota.py 192.168.0.78 status
-python .\tools\ota.py 192.168.0.78 upload "$env:LOCALAPPDATA\SmartHeat\esp-build\smartheat_controller.bin"
-python .\tools\ota.py 192.168.0.78 rollback
+python .\tools\ota.py 192.0.2.10 status
+python .\tools\ota.py 192.0.2.10 upload "$env:LOCALAPPDATA\SmartHeat\esp-build\smartheat_controller.bin"
+python .\tools\ota.py 192.0.2.10 rollback
 ```
 
 Сборка ESP-IDF создаёт один набор учётных данных в
